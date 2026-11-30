@@ -96,6 +96,7 @@ Read the documents whose described content is relevant before deciding or changi
 - 仅支持六个活跃运行时：Claude Code、Codex、OpenCode、Cursor、Pi、Antigravity；此为显式 allowlist，新增不在 allowlist 内的运行时需未来用户显式决策后才可加入。
 - 已有 Kimi 兼容实现（适配器/shim/扫描/样式/资源/历史解析/测试夹具）可保留于源码与磁盘，处于 dormant：不再维护、不新增功能、不在任何用户可见入口中出现（新建会话、助手选择器/目录/筛选、接力/恢复/菜单、TUI 与手机侧列表/详情入口均隐藏）。
 - 存量用户历史文件始终保留不删；展示与投影层按活跃 allowlist 过滤，不泄露入口；直接的程序化兼容调用可保留但不经 UI 暴露。
+- **中间层边界（永久，2026-11-27 机主裁定）**：Corral 作为运行时无关的中间层，**禁止把 Corral 能力做成各运行时的插件、Hook 或扩展**（如 Claude Code Hook、Pi Extension、OpenCode Plugin 等），避免跨运行时维护膨胀；唯一存量例外是 Pi 的会话识别扩展（`corral-session-identity`，见 `PI_SESSION_IDENTITY_EXTENSION_DESIGN.md`），仅因 Pi 缺少原生会话身份关联机制而迫不得已保留。
 
 <!-- managed:inherited-agents:end -->
 
@@ -126,6 +127,7 @@ Read the documents whose described content is relevant before deciding or editin
 - [Agent session delegation](docs/design/AGENT_SESSION_DELEGATION_DESIGN.md): Verified CLI/control gaps, reference architectures, historical resume and fresh runtime/model creation, prompt delivery, durable monitoring, results, crash recovery and installed acceptance.
 - [Corral workflow orchestration](docs/design/CORRAL_WORKFLOW_DESIGN.md): `corral workflow` Python orchestration, pure-CLI structured output, global capability/routing metadata, circuit breaking/degradation, session-list isolation and Mac-first visual flowchart design.
 - [Plugin architecture & core decoupling](docs/design/PLUGIN_ARCHITECTURE_DESIGN.md): External executable plugin model (`plugin.json` manifest, `corral plugin` lifecycle, Homebrew-safe storage), Core extension contracts (session hiding, host leases, remote events/RPC, per-plugin skills), client management UI (Mac/iOS/TUI) and `plugin.*` remote protocol, layering cleanup and phased migration for `workflow` and `a2a`/`control`.
+- [Plugin development guide](docs/PLUGIN_DEVELOPMENT_GUIDE.md): Third-party plugin 5-minute quickstart (`corral plugin init`), zero-config `PATH` extensions, `plugin.json` schema, runtime environment variables, `corral internal` Core contracts, `skills/` auto-sync, and distribution.
 - [Bundled agent skills](docs/design/BUNDLED_AGENT_SKILLS_DESIGN.md): Approved corral-* names, runtime skill paths, AgentSync coexistence, default registration, packaging boundaries, protected ownership, implicit selection and discovery/execution acceptance.
 - [docs/design/WINDOWS_COMPATIBILITY_DESIGN.md](docs/design/WINDOWS_COMPATIBILITY_DESIGN.md): Decision against Windows and dedicated WSL product support.
 - [docs/PERFORMANCE_KNOWLEDGE_BASE.md](docs/PERFORMANCE_KNOWLEDGE_BASE.md): Performance, caching, load, offline data and profiling.

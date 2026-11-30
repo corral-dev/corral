@@ -713,6 +713,72 @@ class DedupeKeepaliveNameTests(unittest.TestCase):
         self.assertNotIn("keepalive_name", other)
         self.assertNotIn("pi:bbb", store.hosted)
 
+    def test_dedupe_prefers_live_session_over_stale_hosted_owner(self) -> None:
+        from corral.store import SessionStore
+
+        store = SessionStore(limit=5)
+        store.hosted = {"antigravity:old": "corral-antigravity-0c28bcdb"}
+        store._session_key_migrations = {"antigravity:0c28bcdb": "antigravity:old"}
+        stale = {
+            "source": "antigravity",
+            "id": "old",
+            "live": False,
+            "keepalive_name": "corral-antigravity-0c28bcdb",
+        }
+        fresh = {
+            "source": "antigravity",
+            "id": "new",
+            "live": True,
+            "keepalive_name": "corral-antigravity-0c28bcdb",
+        }
+        by_key = {"antigravity:old": stale, "antigravity:new": fresh}
+        store._dedupe_keepalive_names(by_key)
+        self.assertNotIn("keepalive_name", stale)
+        self.assertEqual(fresh.get("keepalive_name"), "corral-antigravity-0c28bcdb")
+        self.assertNotIn("antigravity:old", store.hosted)
+        self.assertEqual(store.hosted.get("antigravity:new"), "corral-antigravity-0c28bcdb")
+        self.assertEqual(
+            store.session_key_migrations().get("antigravity:0c28bcdb"),
+            "antigravity:new",
+        )
+
+    def test_in_pane_switch_transfers_hosted_ownership_to_live_session(self) -> None:
+        from corral.store import SessionStore
+
+        store = SessionStore(limit=5)
+        store.hosted = {"antigravity:da9edb2f": "corral-antigravity-0c28bcdb"}
+        store._session_key_migrations = {"antigravity:0c28bcdb": "antigravity:da9edb2f"}
+        old_session = {
+            "source": "antigravity",
+            "id": "da9edb2f",
+            "mtime": 100.0,
+            "live": False,
+            "title": "old",
+        }
+        new_session = {
+            "source": "antigravity",
+            "id": "7277bffd",
+            "mtime": 200.0,
+            "live": True,
+            "pid": 25023,
+            "keepalive_name": "corral-antigravity-0c28bcdb",
+            "title": "new",
+        }
+        store.sessions = {"antigravity": [new_session, old_session]}
+        with store.lock:
+            store._rebuild_order_and_titles()
+        self.assertNotIn("keepalive_name", old_session)
+        self.assertEqual(new_session.get("keepalive_name"), "corral-antigravity-0c28bcdb")
+        self.assertNotIn("antigravity:da9edb2f", store.hosted)
+        self.assertEqual(
+            store.hosted.get("antigravity:7277bffd"),
+            "corral-antigravity-0c28bcdb",
+        )
+        self.assertEqual(
+            store.session_key_migrations().get("antigravity:0c28bcdb"),
+            "antigravity:7277bffd",
+        )
+
     def test_duplicate_keepalive_only_embeds_once(self) -> None:
         from corral.ui.controllers.layout_controller import LayoutControllerMixin
 

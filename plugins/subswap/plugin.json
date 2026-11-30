@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "subswap",
+  "version": "0.1.0",
+  "description": "Read-only Subswap quota monitoring for Mac, iPhone, and CLI.",
+  "core_api": ">=1.0,<2.0",
+  "runtime": "executable",
+  "commands": ["quotas"],
+  "entrypoint": "bin/corral-subswap",
+  "describe_file": "describe.json",
+  "skills_dir": "skills",
+  "remote_namespaces": ["quotas."]
+}

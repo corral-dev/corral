@@ -1607,7 +1607,10 @@ def cmd_describe(args, registry) -> dict:
 
     if args.target:
         target = args.target if isinstance(args.target, str) else " ".join(args.target)
-        spec = next((c for c in COMMANDS if c["name"] == target), None)
+        spec = next(
+            (c for c in COMMANDS if c["name"] == target and c["name"].split()[0] not in _PLUGIN_OWNED_ROOTS),
+            None,
+        )
         if spec is not None:
             return _ok(_describe_command(spec, full=True))
         plugin_match = plugins.describe_plugin_commands(target)
@@ -1616,6 +1619,19 @@ def cmd_describe(args, registry) -> dict:
             if kind == "group":
                 return _ok({"commands": payload})
             return _ok(payload)
+
+        if plugins.use_bundled_a2a(target.split()[0] if target.split() else ""):
+            bundled_spec = next((c for c in COMMANDS if c["name"] == target), None)
+            if bundled_spec is not None:
+                return _ok(_describe_command(bundled_spec, full=True))
+            if target == "a2a":
+                return _ok({
+                    "commands": [
+                        _describe_command(c, full=False)
+                        for c in COMMANDS
+                        if c["name"].split()[0] in _PLUGIN_OWNED_ROOTS
+                    ],
+                })
 
         low = target.lower()
         next_cmds = [f"{_bin()} describe"]
@@ -1651,7 +1667,12 @@ def cmd_describe(args, registry) -> dict:
         if isinstance(entry, dict) and entry.get("enabled", True)
     ]
     return _ok({
-        "commands": [_describe_command(spec, full=False) for spec in COMMANDS],
+        "commands": [
+            _describe_command(spec, full=False)
+            for spec in COMMANDS
+            if spec["name"].split()[0] not in _PLUGIN_OWNED_ROOTS
+            or plugins.use_bundled_a2a(spec["name"].split()[0])
+        ],
         "plugins": plugin_summaries,
     })
 
@@ -2426,8 +2447,17 @@ for _verb in ("status", "install", "uninstall"):
     if any(spec["name"] == f"skills {_verb}" for spec in COMMANDS):
         HANDLERS[f"skills {_verb}"] = _skills_handler(_verb)
 
+_PLUGIN_OWNED_ROOTS = frozenset({"a2a", "send"})
+# The handler registry includes plugin-owned commands exposed through the
+# internal bridge. Public bootstrap roots below still exclude those groups.
 COMMAND_NAMES = tuple(spec["name"] for spec in COMMANDS)
-COMMAND_ROOT_NAMES = tuple(dict.fromkeys(spec["name"].split()[0] for spec in COMMANDS))
+COMMAND_ROOT_NAMES = tuple(
+    dict.fromkeys(
+        spec["name"].split()[0]
+        for spec in COMMANDS
+        if spec["name"].split()[0] not in _PLUGIN_OWNED_ROOTS
+    )
+)
 
 
 def _control_dispatch(name: str, args, registry) -> dict:

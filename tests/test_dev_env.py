@@ -159,6 +159,9 @@ class DevEnvironmentTests(unittest.TestCase):
             install_sh = (scripts_dir.parent / "install.sh").read_text(encoding="utf-8")
             self.assertIn(sesskit_dep.wheel_requirement("darwin"), install_sh)
             self.assertIn(sesskit_dep.wheel_requirement("linux"), install_sh)
+            workflow = (scripts_dir.parent / "plugins/workflow/pyproject.toml").read_text(encoding="utf-8")
+            self.assertIn(sesskit_dep.wheel_requirement("darwin"), workflow)
+            self.assertIn(sesskit_dep.wheel_requirement("linux"), workflow)
         finally:
             sys.path.remove(str(scripts_dir))
 

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "corral"
-version = "1.0.5"
+version = "1.0.6"
 description = "Corral: terminal session handoff for Claude Code, Codex CLI, OpenCode, Cursor Agent CLI, Pi, and Antigravity."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -89,7 +89,19 @@ corral = "corral.bootstrap:main"
 python-source = "src"
 module-name = "corral._native"
 features = ["pyo3/abi3-py310"]
-include = ["corral/ui/assets/*.json", "corral/pi_extension/*.ts", "corral/skills/*/SKILL.md", "corral/skills/*/references/*.md"]
+include = [
+  "corral/ui/assets/*.json",
+  "corral/pi_extension/*.ts",
+  "corral/skills/*/SKILL.md",
+  "corral/skills/*/references/*.md",
+  "plugins/*/plugin.json",
+  "plugins/*/describe.json",
+  "plugins/*/bin/*",
+  "plugins/*/skills/*/SKILL.md",
+  "plugins/workflow/pyproject.toml",
+  "plugins/workflow/src/corral_workflow/*.py",
+  "plugins/workflow/src/corral_workflow/*.json",
+]
 
 [tool.ruff]
 line-length = 120

@@ -322,6 +322,7 @@ _ACTION_I18N = {
     "focus_list": "action.focus_list",
     "toggle_sidebar": "action.toggle_sidebar",
     "toggle_hud": "action.toggle_hud",
+    "manage_plugins": "action.plugins",
     "save_screenshot": "action.screenshot",
     "preview_home": "action.preview_home",
     "preview_end": "action.preview_end",
@@ -366,6 +367,7 @@ def _main_bindings() -> list[Binding]:
         Binding("ctrl+x", "delete_session", t("action.delete_session"), priority=True),
         # 会话小窗展开/收起。Footer 已经很挤，这个键不展示；小窗自身可点。
         Binding("ctrl+g", "toggle_hud", t("action.toggle_hud"), show=False),
+        Binding("f8", "manage_plugins", t("action.plugins"), show=False, priority=True),
         Binding("f12", "save_screenshot", t("action.screenshot"), show=False),
         # 右栏静态对话预览滚动（列表聚焦时也生效；优先级高于 ListView 的同名键）
         Binding("home", "preview_home", t("action.preview_home"), show=False, priority=True),
@@ -1940,6 +1942,12 @@ class MainScreen(
         )
         if key:
             await self._reveal_session(key)
+
+    @work
+    async def action_manage_plugins(self) -> None:
+        from corral.ui.plugins_modal import PluginsModal
+
+        await self.app.push_screen_wait(PluginsModal())
 
     @work
     async def action_new_session(self) -> None:

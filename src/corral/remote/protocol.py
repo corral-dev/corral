@@ -235,6 +235,8 @@ CAPABILITY_SESSION_EXPORT = "session_export"
 CAPABILITY_CHAT_STREAMING = "chat_streaming"
 # Read-only Subswap quota snapshots & change stream (`quotas.*`).
 CAPABILITY_QUOTAS = "quotas"
+# Host exposes plugin.* lifecycle RPCs and CH_PLUGINS / CH_CAPABILITIES events.
+CAPABILITY_PLUGIN_MANAGEMENT = "plugin_management"
 M_PAIR = "pair"                      # 用一次性配对码完成配对
 M_PUSH_REGISTER = "push.register"    # 上报推送令牌
 M_COMMAND_STATUS = "command.status"  # 只读：按 command_id 查回执（含 unseen）
@@ -333,10 +335,21 @@ M_QUOTAS_SNAPSHOT = "quotas.snapshot"
 M_QUOTAS_WATCH = "quotas.watch"
 M_QUOTAS_UNWATCH = "quotas.unwatch"
 
+M_PLUGIN_LIST = "plugin.list"
+M_PLUGIN_WATCH = "plugin.watch"
+M_PLUGIN_UNWATCH = "plugin.unwatch"
+M_PLUGIN_SET_ENABLED = "plugin.set_enabled"
+M_PLUGIN_INSTALL = "plugin.install"
+M_PLUGIN_UPGRADE = "plugin.upgrade"
+M_PLUGIN_REMOVE = "plugin.remove"
+M_PLUGIN_DOCTOR = "plugin.doctor"
+
 # 订阅通道名前缀
 CH_SESSIONS = "sessions"
 CH_LAYOUT = "layout"
 CH_QUOTAS = "quotas"
+CH_PLUGINS = "plugins"
+CH_CAPABILITIES = "capabilities"
 
 
 def screen_channel(session_key: str) -> str:
@@ -408,6 +421,8 @@ def parse_push_receipt(raw: bytes) -> dict:
 E_USAGE = "usage_error"
 E_NOT_FOUND = "not_found"
 E_UNAUTHORIZED = "unauthorized"
+E_FORBIDDEN = "forbidden"
+E_CONFLICT = "conflict"
 E_UNAVAILABLE = "unavailable"
 E_INTERNAL = "internal_error"
 E_RATE_LIMITED = "rate_limited"

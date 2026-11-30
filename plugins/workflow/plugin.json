@@ -7,6 +7,7 @@
   "runtime": "python-venv",
   "commands": ["workflow", "wf"],
   "entrypoint": "bin/corral-workflow",
+  "rpc_args": ["--rpc-stdio"],
   "describe_file": "describe.json",
   "skills_dir": "skills",
   "session_hide_prefixes": ["[corral-wf:"],

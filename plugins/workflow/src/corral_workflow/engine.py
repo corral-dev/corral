@@ -34,6 +34,7 @@ from corral_workflow.routing import (
 )
 from corral_workflow.scanner import ensure_inventory_fresh
 from corral_workflow.schema import validate_json, validate_schema_definition
+from corral_workflow.state_bridge import build_handoff_context, caller_session_ref
 from corral_workflow.store import WorkflowStore
 from corral_workflow.visibility import workflow_marker
 from corral_workflow.worktree import (
@@ -43,6 +44,16 @@ from corral_workflow.worktree import (
 )
 
 DEFAULT_MAX_CONCURRENCY = 12
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+
+
+class _WorkflowPaused(Exception):
+    """Internal control-flow signal for zero-process durable pauses."""
+
+    def __init__(self, reason: str, *, resume_at: float | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.resume_at = resume_at
 DEFAULT_MAX_TOTAL_STEPS = 200
 DEFAULT_MAX_FINISH_NUDGES = 2
 
@@ -134,6 +145,21 @@ class AgentBackend:
     async def close_session(self, session: AgentSessionRef, *, actor: str) -> None:
         raise NotImplementedError
 
+    async def resume_session(
+        self,
+        *,
+        session_ref: str,
+        keepalive_name: str | None,
+        runtime: str,
+        cwd: str,
+        model: str | None,
+        wf_id: str,
+        node_id: str,
+        actor: str,
+    ) -> AgentSessionRef | None:
+        """Resume an existing agent session in place; return ``None`` if unsupported or unavailable."""
+        return None
+
 
 class LocalControllerBackend(AgentBackend):
     """Production backend over ``AgentSessionControl.LocalController`` with Corral adapter profiles.
@@ -186,6 +212,49 @@ class LocalControllerBackend(AgentBackend):
             session_id=handle.id,
             runtime=runtime,
             session_ref=session_ref,
+            keepalive_name=keepalive,
+            model=model,
+        )
+
+    async def resume_session(
+        self,
+        *,
+        session_ref: str,
+        keepalive_name: str | None,
+        runtime: str,
+        cwd: str,
+        model: str | None,
+        wf_id: str,
+        node_id: str,
+        actor: str,
+    ) -> AgentSessionRef | None:
+        from corral_workflow.state_bridge import acquire_host_lease
+
+        controller = self._get_controller()
+        candidates = [c for c in (keepalive_name, session_ref) if c]
+        if not candidates:
+            return None
+        handle = None
+        for target_id in candidates:
+            try:
+                handle = await controller.resume(target_id, cwd=cwd, actor=actor)
+                break
+            except Exception:
+                continue
+        if handle is None:
+            return None
+        resolved_ref = f"{runtime}:{handle.native_id}" if getattr(handle, "native_id", None) else session_ref
+        keepalive = getattr(handle, "instance_id", None) or getattr(handle, "id", None) or keepalive_name
+        if keepalive:
+            acquire_host_lease(
+                lease_id=f"{wf_id}:{node_id}",
+                keepalive_name=str(keepalive),
+                store_root=self._store.root,
+            )
+        return AgentSessionRef(
+            session_id=handle.id,
+            runtime=runtime,
+            session_ref=resolved_ref,
             keepalive_name=keepalive,
             model=model,
         )
@@ -638,11 +707,17 @@ class WorkflowRunContext:
     cwd: Path
     max_concurrency: int
     max_total_steps: int
+    run_epoch: int = 1
+    fresh_steps: bool = False
+    deadline_at: float | None = None
     override_targets: dict[str, str] = field(default_factory=dict)
     current_phase_id: str | None = None
     last_top_node_id: str | None = None
     step_counter: int = 0
     cancelled: bool = False
+    pause_requested: bool = False
+    pause_reason: str | None = None
+    pause_resume_at: float | None = None
     checkpoint_invalidated: bool = False
 
 
@@ -779,6 +854,9 @@ class WorkflowEngine:
         resume: bool = False,
         override_targets: dict[str, str] | None = None,
         update_script_snapshot: bool = False,
+        initiator_session_ref: str | None = None,
+        max_runtime_s: float | None = None,
+        fresh_steps: bool = False,
     ) -> dict[str, Any]:
         if self._auto_scan:
             ensure_inventory_fresh(self.store)
@@ -788,31 +866,45 @@ class WorkflowEngine:
         run_id = wf_id or f"wf_{uuid.uuid4().hex[:12]}"
 
         resolved_cwd_input = cwd
-        if resume and resolved_cwd_input is None:
+        existing_deadline: float | None = None
+        if resume:
             existing_run = self.store.get_workflow_run(run_id)
-            if existing_run.get("cwd"):
+            if resolved_cwd_input is None and existing_run.get("cwd"):
                 resolved_cwd_input = existing_run["cwd"]
+            existing_deadline = existing_run.get("deadline_at")
         work_cwd = Path(resolved_cwd_input or os.getcwd()).expanduser().resolve()
         owner_pid = os.getpid()
+        deadline_at = (
+            (time.time() + float(max_runtime_s))
+            if (max_runtime_s is not None and float(max_runtime_s) > 0)
+            else existing_deadline
+        )
 
         if resume:
-            self.store.set_workflow_owner(
+            run_rec = self.store.set_workflow_owner(
                 run_id,
                 owner_pid,
                 clear_cancel=True,
+                approve_paused=True,
+                deadline_at=deadline_at,
                 script_source=source if update_script_snapshot else None,
                 script_sha256=script_sha if update_script_snapshot else None,
                 actor=self._actor,
             )
         else:
-            self.store.create_workflow_run(
+            resolved_initiator = (
+                initiator_session_ref if initiator_session_ref is not None else caller_session_ref()
+            )
+            run_rec = self.store.create_workflow_run(
                 wf_id=run_id,
                 name=name,
                 script_path=script_path,
                 script_sha256=script_sha,
                 script_source=source,
                 cwd=str(work_cwd),
+                initiator_session_ref=resolved_initiator,
                 owner_pid=owner_pid,
+                deadline_at=deadline_at,
                 args=dict(args or {}),
                 max_concurrency=max(1, int(max_concurrency)),
                 actor=self._actor,
@@ -823,6 +915,9 @@ class WorkflowEngine:
             cwd=work_cwd,
             max_concurrency=max(1, int(max_concurrency)),
             max_total_steps=max(1, int(max_total_steps)),
+            run_epoch=int(run_rec.get("run_epoch") or 1),
+            fresh_steps=bool(fresh_steps),
+            deadline_at=deadline_at,
             override_targets=dict(override_targets or {}),
         )
         self._global_sem = asyncio.Semaphore(self._ctx.max_concurrency)
@@ -843,10 +938,24 @@ class WorkflowEngine:
                 main_task.cancel()
 
         async def _watch_cancel() -> None:
+            last_hb = time.monotonic()
             while main_task is not None and not main_task.done():
                 if self.store.is_cancel_requested(run_id):
                     _trigger_cancel()
                     return
+                if self._ctx is not None:
+                    if self._ctx.deadline_at is not None and time.time() >= self._ctx.deadline_at:
+                        self._ctx.pause_requested = True
+                        self._ctx.pause_reason = "deadline_exceeded"
+                        if not main_task.done():
+                            main_task.cancel()
+                        return
+                    now_m = time.monotonic()
+                    if now_m - last_hb >= HEARTBEAT_INTERVAL_SECONDS:
+                        last_hb = now_m
+                        if not self.store.touch_heartbeat(run_id, expected_epoch=self._ctx.run_epoch):
+                            _trigger_cancel()
+                            return
                 await asyncio.sleep(0.1)
 
         try:
@@ -862,7 +971,13 @@ class WorkflowEngine:
             result = await main_task
             self._check_cancelled()
             if self._ctx.current_phase_id:
-                self.store.upsert_node(run_id, self._ctx.current_phase_id, status="completed", finished_at=time.time())
+                self.store.upsert_node(
+                    run_id,
+                    self._ctx.current_phase_id,
+                    status="completed",
+                    finished_at=time.time(),
+                    expected_epoch=self._ctx.run_epoch,
+                )
             run_record = self.store.update_workflow_run(
                 run_id,
                 status="completed",
@@ -870,6 +985,7 @@ class WorkflowEngine:
                 error=None,
                 finished=True,
                 actor=self._actor,
+                expected_epoch=self._ctx.run_epoch,
             )
             if run_record["status"] == "cancelled":
                 self.store.mark_running_nodes_cancelled(run_id)
@@ -880,6 +996,14 @@ class WorkflowEngine:
                     context={"wf_id": run_id, "workflow_status": "cancelled"},
                 )
             return run_record
+        except _WorkflowPaused as paused_exc:
+            return self.store.pause_workflow_run(
+                run_id,
+                reason=paused_exc.reason,
+                resume_at=paused_exc.resume_at,
+                expected_epoch=self._ctx.run_epoch,
+                actor=self._actor,
+            )
         except WorkflowError as exc:
             if self._ctx.cancelled or self.store.is_cancel_requested(run_id):
                 self.store.mark_running_nodes_cancelled(run_id)
@@ -909,6 +1033,7 @@ class WorkflowEngine:
                 error=exc.to_error_dict(),
                 finished=True,
                 actor=self._actor,
+                expected_epoch=self._ctx.run_epoch,
             )
             raise WorkflowError(
                 exc.code,
@@ -920,6 +1045,14 @@ class WorkflowEngine:
                 context={**(exc.context or {}), "wf_id": run_id, "workflow_status": run_record["status"]},
             ) from exc
         except asyncio.CancelledError as exc:
+            if self._ctx is not None and self._ctx.pause_requested:
+                return self.store.pause_workflow_run(
+                    run_id,
+                    reason=self._ctx.pause_reason or "deadline_exceeded",
+                    resume_at=self._ctx.pause_resume_at,
+                    expected_epoch=self._ctx.run_epoch,
+                    actor=self._actor,
+                )
             self._ctx.cancelled = True
             self.store.mark_running_nodes_cancelled(run_id)
             self.store.update_workflow_run(
@@ -968,7 +1101,11 @@ class WorkflowEngine:
                 await self._close_session_safe(sess)
             self._active_sessions.clear()
             try:
-                self.store.update_workflow_run(run_id, clear_owner=True)
+                self.store.update_workflow_run(
+                    run_id,
+                    clear_owner=True,
+                    expected_epoch=self._ctx.run_epoch if self._ctx is not None else None,
+                )
             except Exception:
                 pass
 
@@ -1135,6 +1272,80 @@ class WorkflowEngine:
             if target_node:
                 engine.store.record_step_log(wf_id, target_node, msg)
 
+        async def wait_for_approval(
+            prompt: str,
+            *,
+            step_key: str | None = None,
+            role: str | None = None,
+        ) -> dict[str, Any]:
+            assert engine._ctx is not None
+            engine._check_cancelled()
+            key = step_key or f"approval:{engine._ctx.step_counter + 1}"
+            ckpt = engine._lookup_valid_checkpoint(wf_id, key, None)
+            if ckpt is not None:
+                return {"approved": True, "from_checkpoint": True, "node_id": ckpt["node_id"]}
+            node_id = engine._next_node_id("approval")
+            engine.store.upsert_node(
+                wf_id,
+                node_id,
+                step_key=key,
+                parent_id=engine._ctx.current_phase_id,
+                node_type="step",
+                kind="approval",
+                role=role or prompt[:64] or "Approval Gate",
+                status="waiting_input",
+                progress_note=prompt[:200],
+                started_at=time.time(),
+                expected_epoch=engine._ctx.run_epoch,
+            )
+            raise _WorkflowPaused(prompt)
+
+        async def sleep_until(
+            timestamp: float,
+            *,
+            step_key: str | None = None,
+            reason: str | None = None,
+        ) -> dict[str, Any]:
+            assert engine._ctx is not None
+            engine._check_cancelled()
+            key = step_key or f"sleep:{engine._ctx.step_counter + 1}"
+            if time.time() >= float(timestamp):
+                ckpt = engine._lookup_valid_checkpoint(wf_id, key, None)
+                if ckpt is None:
+                    node_id = engine._next_node_id("timer")
+                    now_ts = time.time()
+                    engine.store.upsert_node(
+                        wf_id,
+                        node_id,
+                        step_key=key,
+                        parent_id=engine._ctx.current_phase_id,
+                        node_type="step",
+                        kind="timer",
+                        role=reason or "Scheduled Wake",
+                        status="completed",
+                        output={"woke_at": now_ts, "resume_at": float(timestamp)},
+                        output_committed=True,
+                        started_at=now_ts,
+                        finished_at=now_ts,
+                        expected_epoch=engine._ctx.run_epoch,
+                    )
+                return {"woke": True, "resume_at": float(timestamp)}
+            node_id = engine._next_node_id("timer")
+            engine.store.upsert_node(
+                wf_id,
+                node_id,
+                step_key=key,
+                parent_id=engine._ctx.current_phase_id,
+                node_type="step",
+                kind="timer",
+                role=reason or "Scheduled Wake",
+                status="paused",
+                progress_note=reason or f"Resume at {int(timestamp)}",
+                started_at=time.time(),
+                expected_epoch=engine._ctx.run_epoch,
+            )
+            raise _WorkflowPaused(reason or "scheduled_resume", resume_at=float(timestamp))
+
         return {
             "__builtins__": __builtins__,
             "args": args,
@@ -1148,6 +1359,8 @@ class WorkflowEngine:
             "shell": shell,
             "parallel": parallel,
             "pipeline": pipeline,
+            "wait_for_approval": wait_for_approval,
+            "sleep_until": sleep_until,
             "log": log,
         }
 
@@ -1619,9 +1832,22 @@ class WorkflowEngine:
                 context=err,
             )
 
+        resumable_node: dict[str, Any] | None = None
+        if step_key and existing_session is None and not self._ctx.fresh_steps:
+            resumable_node = self.store.find_resumable_node(wf_id, step_key, input_hash)
+
         worktree_info = existing_worktree
         exec_cwd = spec["cwd"]
-        if spec.get("workspace") == "worktree" and worktree_info is None:
+        if (
+            spec.get("workspace") == "worktree"
+            and worktree_info is None
+            and resumable_node is not None
+            and resumable_node.get("worktree_path")
+            and Path(str(resumable_node["worktree_path"])).is_dir()
+        ):
+            worktree_info = {"worktree_path": str(resumable_node["worktree_path"])}
+            exec_cwd = worktree_info["worktree_path"]
+        elif spec.get("workspace") == "worktree" and worktree_info is None:
             wt_dir = self.store.root / "worktrees" / wf_id / node_id
             worktree_info = create_worktree(exec_cwd, wt_dir)
             exec_cwd = worktree_info["worktree_path"]
@@ -1642,6 +1868,7 @@ class WorkflowEngine:
         attempts_log: list[dict[str, Any]] = []
         retries = int(spec.get("retries", 2))
         assert self._global_sem is not None
+        used_resumable = False
 
         async with self._global_sem:
             for cand in candidates:
@@ -1670,6 +1897,7 @@ class WorkflowEngine:
                         resolved={**cand, "attempts": attempts_log},
                         worktree_path=worktree_info["worktree_path"] if worktree_info else None,
                         attempt=len(attempts_log) + 1,
+                        expected_epoch=self._ctx.run_epoch,
                     )
 
                     async def _run_once(
@@ -1678,8 +1906,56 @@ class WorkflowEngine:
                         attempt_no: int,
                         cur_prompt: str,
                     ):
+                        nonlocal used_resumable
                         created_here = False
                         sess = cur_session
+                        turn_prompt = cur_prompt
+                        if sess is None and resumable_node is not None and not used_resumable and attempt_no == 1:
+                            used_resumable = True
+                            prev_ref = str(resumable_node.get("session_ref") or "")
+                            prev_keepalive = resumable_node.get("keepalive_name")
+                            prev_resolved = resumable_node.get("resolved") or {}
+                            prev_runtime = (
+                                prev_resolved.get("runtime")
+                                or (prev_ref.split(":", 1)[0] if ":" in prev_ref else None)
+                            )
+                            if prev_ref and prev_runtime == cur_cand["runtime"]:
+                                resumed = await self._backend.resume_session(
+                                    session_ref=prev_ref,
+                                    keepalive_name=str(prev_keepalive) if prev_keepalive else None,
+                                    runtime=cur_cand["runtime"],
+                                    cwd=exec_cwd,
+                                    model=cur_cand.get("model"),
+                                    wf_id=wf_id,
+                                    node_id=node_id,
+                                    actor=self._actor,
+                                )
+                                if resumed is not None:
+                                    sess = resumed
+                                    created_here = True
+                                    self._track_session(sess)
+                                    self.store.upsert_node(
+                                        wf_id,
+                                        node_id,
+                                        status="running",
+                                        session_ref=sess.session_ref,
+                                        keepalive_name=sess.keepalive_name,
+                                        progress_note=f"Resumed session {prev_ref}",
+                                        expected_epoch=self._ctx.run_epoch,
+                                    )
+                                    turn_prompt = (
+                                        "Your previous run was interrupted before finishing. "
+                                        "Continue from your existing conversation context and files on disk, "
+                                        "and submit your final result as instructed below.\n\n"
+                                        + cur_prompt
+                                    )
+                            elif prev_ref and prev_runtime and prev_runtime != cur_cand["runtime"]:
+                                handoff = await asyncio.to_thread(build_handoff_context, prev_ref)
+                                if handoff:
+                                    turn_prompt = (
+                                        f"Cross-runtime handoff from interrupted {prev_runtime} session "
+                                        f"({prev_ref}):\n\n{handoff}\n\n---\n\n{cur_prompt}"
+                                    )
                         if sess is None:
                             sess = await self._backend.create_session(
                                 runtime=cur_cand["runtime"],
@@ -1697,10 +1973,11 @@ class WorkflowEngine:
                                 status="running",
                                 session_ref=sess.session_ref,
                                 keepalive_name=sess.keepalive_name,
+                                expected_epoch=self._ctx.run_epoch,
                             )
                         outcome = await self._backend.run_turn(
                             sess,
-                            prompt=cur_prompt,
+                            prompt=turn_prompt,
                             request_id=f"{wf_id}:{node_id}:a{attempt_no}",
                             timeout=spec.get("timeout"),
                             actor=self._actor,

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "a2a",
+  "version": "0.1.0",
+  "description": "Agent-to-agent peer messaging, capacity guards, kill-switch, and audit controls.",
+  "core_api": ">=1.0,<2.0",
+  "runtime": "executable",
+  "commands": ["a2a", "send"],
+  "entrypoint": "bin/corral-a2a",
+  "describe_file": "describe.json",
+  "skills_dir": "skills"
+}

@@ -449,3 +449,95 @@ class OpenCodeScreenTests(unittest.TestCase):
                  ConversationMessage("user", "执行结果解读：\n| a | b |")]
         self.assertIsNone(nav._opencode_opening(users, users[0]))
         self.assertEqual(nav._opencode_opening(users, users[2]), "执行结果解读：")
+
+
+class AntigravityNavigationAndObservabilityTests(unittest.TestCase):
+    def test_antigravity_scroll_profile_and_top_banner_and_scroll_view(self):
+        profile = nav._SCROLL_PROFILES["antigravity"]
+        self.assertEqual(profile.marker, "> ")
+        top_screen = (
+            "\n"
+            "      ▄▀▀▄        Antigravity CLI 1.5.18\n"
+            "     ▀▀▀▀▀▀       user@example.com\n"
+            "────────────────────────────────────────\n"
+            "> first prompt\n"
+            "────────────────────────────────────────\n"
+            "> draft\n"
+            "────────────────────────────────────────\n"
+            "Corral │ Gemini 4 │ Medium │ -\n"
+        )
+        self.assertTrue(nav._scroll_at_top(profile, top_screen))
+        self.assertEqual(nav._scroll_prompt_rows(profile, top_screen), [(4, "firstprompt")])
+        view = nav._scroll_view(profile, top_screen)
+        self.assertIn("Antigravity CLI 1.5.18", view)
+        self.assertNotIn("> draft", view)
+
+    def test_antigravity_header_click_accepts_divider_offset_row_2(self):
+        msgs = [
+            ConversationMessage("user", "first prompt"),
+            ConversationMessage("assistant", "first reply"),
+            ConversationMessage("user", "second prompt"),
+            ConversationMessage("assistant", "second reply"),
+        ]
+        composer = "\n" + "─" * 20 + "\n> \n" + "─" * 20 + "\nCorral │ status\n"
+        pinned = "> first prompt\n" + "─" * 20 + "\n  reply body" + composer
+        landed = "\n" + "─" * 20 + "\n> first prompt\n\n  first reply" + composer
+        clicked = [False]
+
+        def fake_screen(_name):
+            return landed if clicked[0] else pinned
+
+        def fake_send_bytes(_name, payload):
+            if b"\x1b[<0;3;1M" in payload:
+                clicked[0] = True
+
+        with (
+            mock.patch.object(nav, "_screen", side_effect=fake_screen),
+            mock.patch.object(embed, "send_key"),
+            mock.patch.object(embed, "send_bytes", side_effect=fake_send_bytes) as send_bytes,
+            mock.patch.object(embed, "navigation_transaction") as tx,
+            mock.patch.object(nav.time, "sleep"),
+        ):
+            tx.return_value.__enter__.return_value = lambda: True
+            nav.navigate_native(
+                "fixture", "antigravity", "first prompt",
+                messages=msgs, selected=msgs[0], prompts=[0, 2],
+            )
+        # Clicked row 0 col 3 to jump via pinned header.
+        self.assertTrue(clicked[0])
+        self.assertTrue(any(b"\x1b[<0;3;1M" in call.args[1] for call in send_bytes.call_args_list))
+
+    def test_antigravity_return_to_latest_uses_pagedown_bursts(self):
+        composer = "\n" + "─" * 20 + "\n> draft\n" + "─" * 20 + "\nstatus\n"
+        scrolled = "older line" + composer
+        bottom = "latest line" + composer
+        screens = iter([scrolled, bottom, bottom, bottom, bottom, bottom, bottom])
+        last = [scrolled]
+
+        def fake_screen(_name):
+            try:
+                last[0] = next(screens)
+            except StopIteration:
+                pass
+            return last[0]
+
+        with (
+            mock.patch.object(nav, "_tmux", return_value="1"),
+            mock.patch.object(nav, "_screen", side_effect=fake_screen),
+            mock.patch.object(embed, "cancel_navigation"),
+            mock.patch.object(embed, "send_key") as send_key,
+            mock.patch.object(embed, "navigation_transaction") as tx,
+            mock.patch.object(nav.time, "sleep"),
+        ):
+            tx.return_value.__enter__.return_value = lambda: True
+            nav.return_to_latest("fixture", "antigravity")
+        self.assertTrue(send_key.called)
+        self.assertTrue(all(arg == "PageDown" for arg in send_key.call_args_list[0].args[1:]))
+
+    def test_unsupported_runtime_carries_diagnostic_detail(self):
+        with mock.patch.object(embed, "navigation_transaction") as tx:
+            tx.return_value.__enter__.return_value = lambda: True
+            with self.assertRaises(nav.PromptNavigationError) as ctx:
+                nav.navigate_native("fixture", "unknown-rt", "hello")
+        self.assertEqual(str(ctx.exception), "prompt_unavailable")
+        self.assertEqual(ctx.exception.detail, "unsupported_runtime:unknown-rt")

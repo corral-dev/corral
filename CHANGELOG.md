@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.6
+
+### English
+
+- Enable bundled plugins on setup and make plugin changes available to connected clients without a host restart.
+- Let paused or interrupted workflows resume from a checkpoint, including a session already started by a workflow step.
+- Install on macOS without Homebrew; the direct installer sets up its own tmux and Python environment.
+- Preserve the working directory on Antigravity handoff, keep a hosted terminal attached to the correct session after `/new` or `/resume`, and leave Antigravity side questions out of the session list.
+
+### 简体中文
+
+- 初次配置时启用随附插件。更改插件状态后，已连接的客户端即可识别，无需重启主机。
+- 暂停或中断的工作流可从检查点继续，也能恢复其中已启动的助手会话。
+- macOS 可直接安装，无需 Homebrew；安装脚本会准备独立的 tmux 和 Python 环境。
+- 接力到 Antigravity 时保留原工作目录；托管终端执行 `/new` 或 `/resume` 后会跟随正确的会话；会话列表不再混入 Antigravity 的旁支问答。
+
 ## 1.0.5
 
 ### English

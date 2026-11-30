@@ -14,7 +14,9 @@ from corral.textutil import text_width
 
 
 class PromptNavigationError(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, detail: str | None = None) -> None:
+        super().__init__(reason)
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -157,7 +159,7 @@ def _tmux(name: str, *args: str) -> str:
         )
         return result.stdout
     except (OSError, subprocess.SubprocessError) as exc:
-        raise PromptNavigationError("prompt_unavailable") from exc
+        raise PromptNavigationError("prompt_unavailable", detail="tmux_error") from exc
 
 
 def buffer_offset(name: str, query: str, *, occurrence: int = 0, total: int = 1) -> int | None:
@@ -219,7 +221,7 @@ def _await_screen(name: str, predicate, timeout: float = 5.0, *, is_current: Cal
         if predicate(text):
             return text
         time.sleep(0.04)
-    raise PromptNavigationError("prompt_unavailable")
+    raise PromptNavigationError("prompt_unavailable", detail="screen_timeout")
 
 
 def _transcript_area(runtime: str, screen: str) -> str:
@@ -838,6 +840,7 @@ _SCROLL_PROFILES = {
     "claude": _ScrollProfile("claude", "❯ ", "Claude Code v", 3, "C-End",
                              ("Jump to bottom", "new message")),
     "codex": _ScrollProfile("codex", "› ", ">_ OpenAI Codex", 2),
+    "antigravity": _ScrollProfile("antigravity", "> ", "Antigravity CLI ", 3),
 }
 
 
@@ -857,6 +860,8 @@ def _scroll_at_top(profile: _ScrollProfile, screen: str) -> bool:
     lines = _transcript_area(profile.runtime, screen).splitlines()[:3]
     if profile.runtime == "codex":
         return any(re.match(r"^ {0,2}>_ OpenAI Codex \(v[0-9.]", line) for line in lines)
+    if profile.runtime == "antigravity":
+        return any(re.search(r"Antigravity CLI [0-9.]", line) for line in lines)
     return any(re.match(r"^(?: {0,2}|╭─+ )Claude Code v[0-9.]", line) for line in lines)
 
 
@@ -879,6 +884,11 @@ def _navigate_claude(name: str, messages: Sequence, selected, is_current: Callab
                         prompts=prompts)
 
 
+def _navigate_antigravity(name: str, messages: Sequence, selected, is_current: Callable[[], bool],
+                          prompts: Sequence[int] | None = None) -> None:
+    _navigate_by_scroll(_SCROLL_PROFILES["antigravity"], name, messages, selected, is_current, prompts=prompts)
+
+
 # Keys per PageUp/PageDown burst. A TUI that falls behind leaves keys queued
 # in the pty; once its small input buffer fills, escape sequences arrive split
 # and their tails ("5~", "6~") are typed into the composer (observed on a busy
@@ -894,7 +904,7 @@ def _scroll_view(profile: _ScrollProfile, screen: str) -> str:
     otherwise read as scrolling (never settling, or a false "moved").
     """
     lines = screen.splitlines()
-    if profile.runtime == "claude":
+    if profile.runtime in {"claude", "antigravity"}:
         borders = [i for i, line in enumerate(lines) if line.strip() and set(line.strip()) == {"─"}]
         cut = borders[-2] if len(borders) >= 2 else None
     else:
@@ -1073,12 +1083,13 @@ def _navigate_by_scroll(profile: _ScrollProfile, name: str, messages: Sequence, 
             if own == target and top_is_target:
                 clicked = click_header(screen)
                 rows_after = _scroll_prompt_rows(profile, clicked)
-                if clicked == screen or (rows_after and rows_after[0][0] == 0
+                max_top_row = 2 if profile.runtime == "antigravity" else 0
+                if clicked == screen or (rows_after and rows_after[0][0] <= max_top_row
                                          and _claude_matches(rows_after[0][1], messages[prompts[target]])):
                     if profile.runtime == "codex":
                         proven = _codex_visible_prompts(clicked, messages, prompts)
                         if not proven or proven.get(min(proven)) != target:
-                            raise PromptNavigationError("prompt_ambiguous")
+                            raise PromptNavigationError("prompt_ambiguous", detail="codex_header_ambiguous")
                     return None  # Landed, or the prompt row itself was already at the top.
                 clicks[0] = False
                 return clicked
@@ -1100,11 +1111,15 @@ def _navigate_by_scroll(profile: _ScrollProfile, name: str, messages: Sequence, 
                     before = screen
                     screen = tick(65, screen)
                     if screen == before:
-                        raise PromptNavigationError("prompt_unavailable")
+                        raise PromptNavigationError("prompt_unavailable", detail="land_stuck_below_header")
                     own = owner(screen, target)
                     continue
-                raise PromptNavigationError("prompt_unavailable")
-            if not clicks[0] and row <= 1:
+                raise PromptNavigationError("prompt_unavailable", detail="land_owner_lost")
+            if profile.runtime == "antigravity" and row <= 2:
+                above_lines = _transcript_area(profile.runtime, screen).splitlines()[:row]
+                if all(not line.strip() or set(line.strip()) == {"─"} for line in above_lines):
+                    return None
+            if not clicks[0] and row <= (2 if profile.runtime == "antigravity" else 1):
                 return None  # Top row, or just below the pinned header drawn over row 0.
             before = screen
             if row > half + 1:
@@ -1117,7 +1132,7 @@ def _navigate_by_scroll(profile: _ScrollProfile, name: str, messages: Sequence, 
             if screen == before:
                 return None  # The conversation end cannot scroll further; the prompt stays visible.
             own = owner(screen, target)
-        raise PromptNavigationError("prompt_unavailable")
+        raise PromptNavigationError("prompt_unavailable", detail="land_budget_exhausted")
 
     initial = _screen(name)
     try:
@@ -1141,7 +1156,7 @@ def _scroll_search(profile, name, messages, prompts, target, is_current, settle,
                    land, at_top, check) -> None:
     screen = _screen(name)
     if not _transcript_area(profile.runtime, screen):
-        raise PromptNavigationError("prompt_unavailable")
+        raise PromptNavigationError("prompt_unavailable", detail="transcript_area_empty")
     own = owner(screen, len(prompts) - 1)
     if target_row(screen, own) is not None:
         lost = land(screen, own)
@@ -1191,7 +1206,7 @@ def _scroll_search(profile, name, messages, prompts, target, is_current, settle,
         if above is not None and below is not None and above - below <= 1:
             # Half a page apart the target row was on screen at `below`; it was
             # not recognised (attachments, commands), so it cannot be verified.
-            raise PromptNavigationError("prompt_unavailable")
+            raise PromptNavigationError("prompt_unavailable", detail="target_unrecognized_in_bracket")
         screen, moved = _page(profile, name, delta, screen, settle, check)
         position += delta
         new_owner = owner(screen, target if own is None else own)
@@ -1203,13 +1218,13 @@ def _scroll_search(profile, name, messages, prompts, target, is_current, settle,
                 # The oldest rendered prompt is newer than the target, e.g. a
                 # resumed process that only shows prompts after a compaction.
                 if oldest is None or oldest > target:
-                    raise PromptNavigationError("prompt_absent")
-                raise PromptNavigationError("prompt_unavailable")
+                    raise PromptNavigationError("prompt_absent", detail="before_oldest_rendered")
+                raise PromptNavigationError("prompt_unavailable", detail="top_without_target")
             # Bursts may stop at the top; restart bounds from this known edge.
             position, above, below, step = 0, None, 0, 1
         elif not moved:
-            raise PromptNavigationError("prompt_unavailable")
-    raise PromptNavigationError("prompt_unavailable")
+            raise PromptNavigationError("prompt_unavailable", detail="no_movement")
+    raise PromptNavigationError("prompt_unavailable", detail="scroll_budget_exhausted")
 
 
 _NATIVE_LIMIT = 15.0
@@ -1235,11 +1250,29 @@ def return_to_latest(name: str, runtime: str, *, is_current: Callable[[], bool] 
         if alternate == "0":
             return  # The caller already returned its local history window.
         if alternate != "1":
-            raise PromptNavigationError("prompt_unavailable")
+            raise PromptNavigationError("prompt_unavailable", detail="alternate_state_unknown")
+        if runtime == "antigravity":
+            # agy 1.5.18 does not respond to C-End over tmux; bounded PageDown
+            # bursts return to the live bottom while preserving composer drafts
+            # and exit immediately when already at the bottom.
+            profile = _SCROLL_PROFILES["antigravity"]
+            for _ in range(30):
+                if not current():
+                    raise PromptNavigationError("prompt_stale")
+                view = _scroll_view(profile, _screen(name))
+                embed.send_key(name, *["PageDown"] * _PAGE_BURST)
+                try:
+                    _await_screen(name, lambda value, old=view: _scroll_view(profile, value) != old,
+                                  timeout=0.5, is_current=current)
+                except PromptNavigationError as exc:
+                    if str(exc) == "prompt_stale":
+                        raise
+                    break
+            return
         keys = {"codex": "C-End", "claude": "C-End", "pi": "C-End", "opencode": "C-M-g"}
         key = keys.get(runtime)
         if key is None:
-            raise PromptNavigationError("prompt_unavailable")
+            raise PromptNavigationError("prompt_unavailable", detail=f"unsupported_runtime:{runtime or 'unknown'}")
         # Legacy search can own the editor. Recognize real runtime chrome only,
         # never quoted transcript text; the existing recovery preserves drafts.
         before = _screen(name)
@@ -1274,10 +1307,10 @@ def navigate_native(name: str, runtime: str, query: str, *, occurrence: int = 0,
     waiting; Escape-based native paths are then skipped entirely.
     """
     if not query or total < 1 or not 0 <= occurrence < total:
-        raise PromptNavigationError("prompt_unavailable")
+        raise PromptNavigationError("prompt_unavailable", detail="invalid_query")
     # Codex Find scans long tool output between hits; any user input still
     # cancels at once, so its bound only limits an abandoned search.
-    _native_long = ("codex", "claude", "opencode", "cursor")
+    _native_long = ("codex", "claude", "opencode", "cursor", "antigravity")
     with embed.navigation_transaction(name, timeout=_NATIVE_LIMIT if runtime in _native_long
                                       else 5.0) as owns_input:
         selected_current = is_current
@@ -1295,6 +1328,9 @@ def navigate_native(name: str, runtime: str, query: str, *, occurrence: int = 0,
         if runtime == "claude":
             _navigate_claude(name, messages, selected, is_current, prompts=prompts)
             return
+        if runtime == "antigravity":
+            _navigate_antigravity(name, messages, selected, is_current, prompts=prompts)
+            return
         if runtime == "cursor":
             # Cursor agent CLI has no prompt-ID timeline; use ordinary
             # scrollback paging which preserves drafts and running turns.
@@ -1306,7 +1342,7 @@ def navigate_native(name: str, runtime: str, query: str, *, occurrence: int = 0,
                                  _texts=_normalized_texts(messages))
             return
         if runtime != "pi":
-            raise PromptNavigationError("prompt_unavailable")
+            raise PromptNavigationError("prompt_unavailable", detail=f"unsupported_runtime:{runtime or 'unknown'}")
 
         def wait(predicate):
             return _await_screen(name, predicate, is_current=is_current)

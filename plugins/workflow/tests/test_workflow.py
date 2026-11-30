@@ -26,7 +26,7 @@ import threading
 import time
 import unittest
 import warnings
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -820,13 +820,14 @@ class SessionListIsolationTests(unittest.TestCase):
             self.assertTrue(is_workflow_session(wf_by_marker))
 
             # Verify generic state-contract DB (hidden-sessions.sqlite3) was populated too.
+            import contextlib
             import sqlite3
 
             from corral_workflow.state_bridge import resolve_state_dir
 
             hidden_db = resolve_state_dir(self.root) / "hidden-sessions.sqlite3"
             self.assertTrue(hidden_db.is_file())
-            with closing(sqlite3.connect(hidden_db)) as conn:
+            with contextlib.closing(sqlite3.connect(hidden_db)) as conn:
                 rows = {r[0] for r in conn.execute("SELECT session_key FROM hidden_sessions").fetchall()}
             self.assertIn("codex:wf-child-1", rows)
             self.assertIn("corral-wf-child-1", rows)
@@ -1112,6 +1113,94 @@ return {
                     cache_file.write_text(json.dumps(cached), encoding="utf-8")
                     res = sync_registry(self.store, force=False)
                     self.assertEqual(res["status"], "not_modified")
+                gc.collect()
+            resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(resource_warnings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_detach_invokes_plugin_module_and_cancels_cleanly(self) -> None:
+        marker = Path(self.tmp.name) / "detach_should_not_exist.marker"
+        script_file = Path(self.tmp.name) / "detach_flow.py"
+        script_file.write_text(
+            f"""
+phase("Step 1")
+await shell("sleep 4", step_key="s1")
+phase("Step 2")
+await shell("touch {marker}", step_key="s2")
+return {{"done": True}}
+""",
+            encoding="utf-8",
+        )
+        # Simulate the editable launcher: its modules are imported, but the child gets no source path from the shell.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PYTHONPATH", None)
+            code, start_env = _run_cli(["run", str(script_file), "--detach"], root=self.root)
+        self.assertEqual(code, EXIT_OK)
+        wf_id = start_env["data"]["wf_id"]
+        pid = start_env["data"]["pid"]
+        self.assertEqual(start_env["data"]["status"], "starting")
+
+        # Wait for the detached `-m corral_workflow` process to register running s1
+        started_s1 = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.store.exists():
+                try:
+                    graph = self.store.get_graph(wf_id)
+                except WorkflowError:
+                    graph = None
+                if graph and graph["workflow"].get("owner_pid") == pid:
+                    s1_nodes = [n for n in graph["nodes"] if n.get("step_key") == "s1" and n["status"] == "running"]
+                    if s1_nodes:
+                        started_s1 = True
+                        break
+            time.sleep(0.05)
+        log_path = Path(start_env["data"]["log_path"])
+        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        self.assertTrue(started_s1, f"Detached workflow process failed to start; log={log_text}")
+
+        code_cancel, cancel_env = _run_cli(["cancel", wf_id, "--wait", "5"], root=self.root)
+        # Reap the child process launched in-process by --detach to avoid zombie accumulation in unittest
+        reap_deadline = time.monotonic() + 3.0
+        while time.monotonic() < reap_deadline:
+            try:
+                waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                if waited_pid == pid:
+                    break
+            except ChildProcessError:
+                break
+            time.sleep(0.05)
+        self.assertEqual(code_cancel, EXIT_OK)
+        self.assertTrue(cancel_env["data"]["cancel_confirmed"])
+        self.assertEqual(cancel_env["data"]["workflow"]["status"], "cancelled")
+        self.assertFalse(marker.exists())
+
+    def test_state_bridge_fetch_model_aliases_http_error_no_resource_warning(self) -> None:
+        from corral_workflow import state_bridge
+
+        class _ErrorHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"boom"}')
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ErrorHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/v1"
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch.dict(os.environ, {"CORRAL_LLM_GATEWAY_URL": url}, clear=False):
+                    aliases = state_bridge.fetch_model_aliases()
+                    self.assertEqual(aliases, [])
                 gc.collect()
             resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
             self.assertEqual(resource_warnings, [])

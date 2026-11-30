@@ -15,6 +15,8 @@ from pathlib import Path
 from corral.remote import protocol
 
 _POLL_INTERVAL_SECONDS = 15.0
+_FAST_TTL_SECONDS = 2.0
+_REFRESH_COOLDOWN_SECONDS = 15.0
 _DEFAULT_TIMEOUT_SECONDS = 25.0
 _CANDIDATE_BINS = (
     Path.home() / ".local" / "bin" / "subswap",
@@ -168,10 +170,14 @@ class QuotaHub:
         *,
         on_event: Callable[[str, dict], None] | None = None,
         poll_interval: float = _POLL_INTERVAL_SECONDS,
+        fast_ttl: float = _FAST_TTL_SECONDS,
+        refresh_cooldown: float = _REFRESH_COOLDOWN_SECONDS,
         fetcher: Callable[[bool], dict] | None = None,
     ) -> None:
         self._on_event = on_event
         self._poll_interval = max(0.05, float(poll_interval))
+        self._fast_ttl = max(0.0, float(fast_ttl))
+        self._refresh_cooldown = max(0.0, float(refresh_cooldown))
         self._fetcher = fetcher or (lambda refresh: fetch_subswap_quotas(refresh=refresh))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -180,7 +186,22 @@ class QuotaHub:
         self._poll_thread: threading.Thread | None = None
         self._last_payload: dict | None = None
         self._last_signature: str | None = None
+        self._last_fast_at: float = 0.0
+        self._last_refresh_at: float = 0.0
         self._inflight: dict[bool, _InflightCall] = {}
+
+    def fast_snapshot(self) -> dict:
+        """Return a fresh-enough cached payload in 0 ms, else do a fast local `subswap status` read."""
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._last_payload is not None
+                and bool(self._last_payload.get("available"))
+                and self._last_fast_at > 0.0
+                and (now - self._last_fast_at) < self._fast_ttl
+            ):
+                return copy.deepcopy(self._last_payload)
+        return self.snapshot(refresh=False)
 
     def snapshot(self, *, refresh: bool = False) -> dict:
         """Return the current quota payload, coalescing concurrent runs."""
@@ -207,9 +228,13 @@ class QuotaHub:
         try:
             payload = self._fetcher(want_refresh)
             sig = _payload_signature(payload)
+            now = time.monotonic()
             with self._lock:
                 self._last_payload = copy.deepcopy(payload)
                 self._last_signature = sig
+                self._last_fast_at = now
+                if want_refresh and bool(payload.get("available")):
+                    self._last_refresh_at = now
                 call.result = payload
             return copy.deepcopy(payload)
         except BaseException as exc:
@@ -221,20 +246,52 @@ class QuotaHub:
                 call.event.set()
 
     def watch_subscribe(self) -> tuple[bool, dict | None]:
-        """Increment watcher count synchronously and report whether a cold refresh is needed."""
+        """Increment watcher count synchronously, returning (needs_live_refresh, fresh_cached)."""
+        now = time.monotonic()
         with self._lock:
             self._watchers += 1
-            cached = copy.deepcopy(self._last_payload)
-            needs_cold = cached is None or not bool(cached.get("available"))
+            cached: dict | None = None
+            if (
+                self._last_payload is not None
+                and bool(self._last_payload.get("available"))
+                and self._last_fast_at > 0.0
+                and (now - self._last_fast_at) < self._fast_ttl
+            ):
+                cached = copy.deepcopy(self._last_payload)
+            needs_refresh = (
+                self._last_refresh_at == 0.0
+                or (now - self._last_refresh_at) >= self._refresh_cooldown
+            )
             self._ensure_poll_thread_locked()
-            return needs_cold, cached
+            return needs_refresh, cached
 
     def watch(self) -> dict:
-        """Subscribe a quota watcher and return current state (refreshing on cold start)."""
-        needs_cold, cached = self.watch_subscribe()
-        if needs_cold:
-            return self.snapshot(refresh=True)
-        return cached or {}
+        """Subscribe a quota watcher and return fast local state immediately."""
+        _needs_refresh, cached = self.watch_subscribe()
+        if cached is not None:
+            return cached
+        return self.fast_snapshot()
+
+    def trigger_background_refresh(self, *, prev_payload: dict | None = None) -> None:
+        """Run a coalesced live `--refresh` off-thread and push CH_QUOTAS when state changes."""
+        prev_sig = _payload_signature(prev_payload) if prev_payload is not None else None
+
+        def _run() -> None:
+            try:
+                payload = self.snapshot(refresh=True)
+            except Exception:
+                return
+            if self._stop:
+                return
+            sig = _payload_signature(payload)
+            if (prev_sig is None or sig != prev_sig) and self._on_event is not None:
+                self._on_event(protocol.CH_QUOTAS, payload)
+
+        threading.Thread(
+            target=_run,
+            daemon=True,
+            name="corral-quota-refresh",
+        ).start()
 
     def unwatch(self) -> None:
         """Release a quota watcher; stops polling once watcher count reaches zero."""

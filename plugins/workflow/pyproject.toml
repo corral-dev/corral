@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,11 @@ name = "corral-plugin-workflow"
 version = "0.1.0"
 description = "Corral workflow plugin: multi-stage Python DAG orchestration, capability routing, and playbooks."
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
-  "sesskit>=0.3.16",
-  "agent-session-control>=0.1.4",
+  "sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.17/sesskit-0.3.17-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl#sha256=17b104e63c0135c006b46db37be90da5917bbd538026b3abc9164a358ec6223a ; sys_platform == 'darwin'",
+  "sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.17/sesskit-0.3.17-py3-none-any.whl#sha256=0586d528334eaa473ae667ba220b6a5a617505f0c729a8ee4438de4b4644a8f2 ; sys_platform != 'darwin'",
+  "agent-session-control @ https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl#sha256=780062cff852f6adef82c94a7057f7d95c8d8cd8768e1e96a1bfa4c9b8ea2392",
 ]
 
 [project.scripts]

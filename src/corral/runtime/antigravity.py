@@ -2,27 +2,9 @@
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
 from corral import liveness
 from corral.models import ConversationMessage, Handoff, LaunchPlan, SessionInfo
 from corral.runtime.base import BaseRuntime, composer_between_rules, usable_cwd
-
-
-def _handoff_add_dir(raw_history_path: str) -> str:
-    """Return an `--add-dir` root covering the handoff file and sibling brain artifacts."""
-    abs_path = os.path.abspath(raw_history_path)
-    if os.path.isdir(abs_path):
-        return abs_path
-    path = Path(abs_path)
-    parts = path.parts
-    for idx in range(len(parts) - 2, 0, -1):
-        if parts[idx] == "brain" and idx + 1 < len(parts):
-            # Covers `<root>/brain/<cid>/.system_generated/logs/transcript_full.jsonl`
-            # plus sibling brain artifacts without exposing neighboring sessions.
-            return str(Path(*parts[: idx + 2]))
-    return os.path.dirname(abs_path)
 
 
 class AntigravityRuntime(BaseRuntime):
@@ -114,12 +96,16 @@ class AntigravityRuntime(BaseRuntime):
         )
 
     def build_new_plan(self, handoff: Handoff) -> LaunchPlan:
+        # Do not pass `--add-dir` for the source history directory: `agy --add-dir`
+        # registers the path as a multi-root workspace and sorts dot-dirs (e.g.
+        # `~/.pi/...`, `~/.gemini/...`) ahead of the project directory in
+        # `workspace_uris`. With `--dangerously-skip-permissions`, `agy` already
+        # reads external history/handoff files by absolute path while keeping the
+        # session workspace strictly on `handoff.original_cwd`.
         return LaunchPlan(
             argv=(
                 self.executable,
                 *self.auto_approve_args,
-                "--add-dir",
-                _handoff_add_dir(handoff.history_path),
                 "-i",
                 handoff.render_prompt(),
             ),

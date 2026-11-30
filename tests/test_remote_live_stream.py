@@ -163,7 +163,36 @@ class LiveStreamBrokerTests(unittest.TestCase):
         self.assertTrue(any(item.get("op") == "clear" for item in ops))
         self.assertEqual(broker.active_streams(f"pi:{sid}"), [])
 
-    def test_unix_socket_receives_pi_events_with_owner_only_permissions(self) -> None:
+    def test_snapshot_cannot_consume_a_pending_shared_delta(self) -> None:
+        events: list[dict] = []
+        broker = live_stream.LiveStreamBroker(
+            emit_event=lambda _, payload: events.append(payload),
+            enable_socket=False,
+            enable_opencode_sse=False,
+        )
+        sid = "01a0d806-55d8-76a3-bb24-3e3b74232588"
+
+        def delta(text: str) -> None:
+            broker.ingest("codex", sid, {
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": sid, "turnId": "turn_1", "itemId": "msg_1", "delta": text},
+            })
+
+        with mock.patch.object(broker, "_ensure_flush_thread_locked"):
+            delta("A")
+            delta("B")
+            key = f"codex:{sid}"
+            snapshot, = broker.active_streams(key)
+            self.assertEqual((snapshot["text"], snapshot["rev"]), ("A", 1))
+            delta("C")
+            with broker._lock:
+                next_delta, = broker._collect_emits_locked(
+                    broker._sessions[key], now=time.monotonic(), only_immediate=False,
+                )
+        self.assertEqual((next_delta["delta"], next_delta["rev"]), ("BC", 2))
+        self.assertEqual(events[0]["text"] + next_delta["delta"], "ABC")
+
+    def test_unix_socket_accepts_codex_but_ignores_legacy_pi_publishers(self) -> None:
         events: queue.Queue[tuple[str, dict]] = queue.Queue()
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="clive-") as td:
             sock_path = Path(td) / "stream.sock"
@@ -180,27 +209,26 @@ class LiveStreamBrokerTests(unittest.TestCase):
             self.assertEqual(broker.socket_path, sock_path)
             self.assertEqual(sock_path.stat().st_mode & 0o777, 0o600)
 
+            sid = "01a0d806-55d8-76a3-bb24-3e3b74232588"
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.connect(str(sock_path))
                 lines = [
                     {"v": 1, "runtime": "pi", "session_id": "pi-s1", "event": {
-                        "type": "message_start", "message": {"id": "m1", "role": "assistant"},
-                    }},
-                    {"v": 1, "runtime": "pi", "session_id": "pi-s1", "event": {
                         "type": "message_update",
                         "message": {"id": "m1", "role": "assistant"},
-                        "assistantMessageEvent": {
-                            "type": "text_delta",
-                            "contentIndex": 0,
-                            "delta": "Streamed via socket",
-                        },
+                        "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Ignored"},
+                    }},
+                    {"v": 1, "runtime": "codex", "session_id": sid, "event": {
+                        "method": "item/agentMessage/delta",
+                        "params": {"threadId": sid, "turnId": "t", "itemId": "m", "delta": "Accepted"},
                     }},
                 ]
                 client.sendall(b"".join(json.dumps(item).encode("utf-8") + b"\n" for item in lines))
 
             key, first = events.get(timeout=1.5)
-            self.assertEqual(key, "pi:pi-s1")
-            self.assertEqual(first["text"], "Streamed via socket")
+            self.assertEqual(key, f"codex:{sid}")
+            self.assertEqual(first["text"], "Accepted")
+            self.assertEqual(broker.active_streams("pi:pi-s1"), [])
 
     def test_opencode_v2_event_routing_and_service_capability_gating(self) -> None:
         events: queue.Queue[tuple[str, dict]] = queue.Queue()

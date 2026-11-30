@@ -584,7 +584,8 @@ class AgentApiTests(unittest.TestCase):
 
     def test_describe_lists_all_commands_without_target(self) -> None:
         args = argparse_namespace(target=None)
-        result = agent_api.cmd_describe(args, self.registry)
+        with mock.patch("corral.plugins.load_index", return_value={}):
+            result = agent_api.cmd_describe(args, self.registry)
         names = {c["name"] for c in result["data"]["commands"]}
         self.assertEqual(names, set(agent_api.COMMAND_NAMES))
 

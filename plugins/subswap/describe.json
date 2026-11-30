@@ -1,0 +1,17 @@
+{
+  "commands": [
+    {
+      "name": "quotas",
+      "help": "Show read-only Subswap account quota snapshots on this host",
+      "risk": "read",
+      "args": [
+        {"flags": ["--refresh"], "kwargs": {"action": "store_true", "help": "Request a live quota refresh"}},
+        {"flags": ["--json"], "kwargs": {"action": "store_true", "help": "Output structured JSON envelope"}}
+      ],
+      "examples": [
+        "corral quotas --json",
+        "corral quotas --refresh --json"
+      ]
+    }
+  ]
+}

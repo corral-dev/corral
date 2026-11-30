@@ -1761,6 +1761,17 @@ class SessionStore:
         # 已从扫描结果消失的会话不能继续占着生成状态，否则标题生成队列会
         # 永久挂着不存在的会话键。
         self.generating.intersection_update(by_key)
+        # Sessions whose keepalive_name came freshly from liveness.annotate() on a
+        # live process. Used below to detect in-pane conversation switches (/new or
+        # /resume) so a stale self.hosted entry on the ended session cannot steal
+        # the pane back from the new live session.
+        live_annotated_by_name: dict[str, list[str]] = {}
+        for key, session in by_key.items():
+            if key in self._force_ended:
+                continue
+            name = str(session.get("keepalive_name") or "")
+            if name and session.get("live"):
+                live_annotated_by_name.setdefault(name, []).append(key)
         for session in by_key.values():
             key = session_key(session)
             # 用户刚结束的会话：进程可能还没退出，扫描仍报 live；强制已结束展示，
@@ -1777,9 +1788,24 @@ class SessionStore:
             # 跑的会话降成已结束预览（切走再切回最容易踩：右栏 remount 后
             # has-session 超时会被当成死亡）。真正结束只走 mark_hosted(None)
             # 或占位卡在「本窗口已不托管且 pane 确认消失」时退役。
+            # 例外：若同一 pane 已被 annotate 明确绑到另一条 live 会话（如托管终端内
+            # 执行 /new 或 /resume 切走了会话），则不能把旧 pane 名回填回已结束会话，
+            # 而是把托管归属移交给新的 live 会话。
             hosted_name = self.hosted.get(key)
             if hosted_name:
-                session["keepalive_name"] = hosted_name
+                live_others = [
+                    other
+                    for other in live_annotated_by_name.get(hosted_name, ())
+                    if other != key
+                ]
+                if not session.get("live") and live_others:
+                    self.hosted.pop(key, None)
+                    if len(live_others) == 1:
+                        new_owner = live_others[0]
+                        self.hosted[new_owner] = hosted_name
+                        self._retarget_provisional_migrations(key, new_owner)
+                else:
+                    session["keepalive_name"] = hosted_name
             title, needs = titles.resolve_initial_title(session, self.cache)
             self.display_titles[key] = title
             # 生成状态必须以标题状态机返回的 needs 为唯一依据。低价值会话、
@@ -1814,29 +1840,46 @@ class SessionStore:
             if len(keys) < 2:
                 continue
             winner = self._preferred_keepalive_owner(name, keys, by_key)
+            transferred_from: list[str] = []
             for key in keys:
                 if key == winner:
                     continue
                 by_key[key].pop("keepalive_name", None)
                 if self.hosted.get(key) == name:
                     self.hosted.pop(key, None)
+                    transferred_from.append(key)
+            if transferred_from and by_key[winner].get("live"):
+                self.hosted[winner] = name
+                for old_owner in transferred_from:
+                    self._retarget_provisional_migrations(old_owner, winner)
+
+    def _retarget_provisional_migrations(self, old_owner: str, new_owner: str) -> None:
+        if not old_owner or not new_owner or old_owner == new_owner:
+            return
+        for prov_key, target in list(self._session_key_migrations.items()):
+            if target == old_owner and prov_key != new_owner:
+                self._session_key_migrations[prov_key] = new_owner
 
     def _preferred_keepalive_owner(
         self, name: str, keys: list[str], by_key: dict[str, dict],
     ) -> str:
-        hosted_hits = [key for key in keys if self.hosted.get(key) == name]
+        live_hits = [key for key in keys if by_key[key].get("live")]
+        if len(live_hits) == 1:
+            return live_hits[0]
+        pool = live_hits if live_hits else keys
+        hosted_hits = [key for key in pool if self.hosted.get(key) == name]
         if len(hosted_hits) == 1:
             return hosted_hits[0]
         ident_hits = [
-            key for key in keys
+            key for key in pool
             if _session_matches_keepalive_ident(by_key[key], name)
         ]
         if len(ident_hits) == 1:
             return ident_hits[0]
-        real = [key for key in keys if not by_key[key].get("provisional")]
+        real = [key for key in pool if not by_key[key].get("provisional")]
         if len(real) == 1:
             return real[0]
-        return keys[0]
+        return pool[0]
 
     def _migrate_provisional_attention(
         self, attention_migrations: list[tuple[str, str, str]],

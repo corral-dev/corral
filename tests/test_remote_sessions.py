@@ -1005,6 +1005,9 @@ class SessionHubPayloadTests(unittest.TestCase):
             mock.patch.object(self.hub, "require_session", return_value=session),
         ):
             exported = self.hub.export_session("claude:exp1")
+            compatible = self.hub.export_session("claude:exp1", include_legacy_json=True)
+        self.assertEqual(json.loads(compatible["json"])["data"]["events"][0]["text"], "hello export")
+        self.assertTrue(os.path.isfile(compatible["path"]))
         self.assertIn("path", exported)
         self.assertNotIn("json", exported)
         exported_path = exported["path"]
@@ -1032,7 +1035,8 @@ class SessionHubPayloadTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": str(cache_dir)}),
             mock.patch.object(self.hub, "require_session", return_value=large_session),
         ):
-            large_exported = self.hub.export_session("claude:exp-large")
+            large_exported = self.hub.export_session("claude:exp-large", include_legacy_json=True)
+        self.assertNotIn("json", large_exported)
         self.assertTrue(os.path.isfile(large_exported["path"]))
         self.assertGreater(os.path.getsize(large_exported["path"]), 3_500_000)
 
@@ -3087,6 +3091,64 @@ class StartupHydrationTests(unittest.TestCase):
 
         session["last_msg_role"] = "invalid"
         self.assertEqual(hub.session_payload(session)["last_msg_role"], "")
+
+    def test_hosted_handoff_updates_version_aliases_and_reconciles_stale_terminals(self) -> None:
+        events: list[tuple[str, dict]] = []
+        hub = SessionHub(scan_limit=10, on_event=lambda ch, ev: events.append((ch, ev)))
+        self.addCleanup(hub.stop)
+
+        old_session = _session(source="antigravity", sid="da9edb2f")
+        old_session["live"] = False
+        new_session = _session(source="antigravity", sid="7277bffd")
+        new_session["live"] = True
+
+        v_unhosted = hub._window_version([new_session], None)
+        new_session["keepalive_name"] = "corral-antigravity-0c28bcdb"
+        v_hosted = hub._window_version([new_session], None)
+        self.assertNotEqual(v_unhosted, v_hosted)
+
+        hub.store._session_key_migrations["antigravity:0c28bcdb"] = "antigravity:da9edb2f"
+        aliases = hub._list_aliases([old_session, new_session])
+        self.assertEqual(aliases.get("antigravity:0c28bcdb"), "antigravity:7277bffd")
+
+        stopped: list[str] = []
+
+        class _FakeStream:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def stop(self) -> None:
+                stopped.append(self.name)
+
+        stream = _FakeStream("corral-antigravity-0c28bcdb")
+        hub._announced_migrations.add(("antigravity:0c28bcdb", "antigravity:da9edb2f"))
+        hub._terminals["antigravity:0c28bcdb"] = (stream, {"viewer-1"})
+        hub._terminals["antigravity:da9edb2f"] = (stream, {"viewer-2"})
+        hub._reconcile_terminal_owners(sessions=[old_session, new_session])
+        self.assertEqual(stopped, ["corral-antigravity-0c28bcdb"])
+        self.assertNotIn("antigravity:0c28bcdb", hub._terminals)
+        self.assertNotIn("antigravity:da9edb2f", hub._terminals)
+        ended_channels = {
+            ch for ch, ev in events if ev.get("type") == "ended" and ev.get("reason") == "rebound"
+        }
+        self.assertEqual(
+            ended_channels,
+            {"term:antigravity:0c28bcdb", "term:antigravity:da9edb2f"},
+        )
+
+        # Normal first-time provisional promotion to the current owner must stay alive.
+        events.clear()
+        stopped.clear()
+        fresh_stream = _FakeStream("corral-antigravity-11223344")
+        promoted = _session(source="antigravity", sid="aaaa1111")
+        promoted["live"] = True
+        promoted["keepalive_name"] = "corral-antigravity-11223344"
+        hub._announced_migrations.add(("antigravity:11223344", "antigravity:aaaa1111"))
+        hub._terminals["antigravity:11223344"] = (fresh_stream, {"viewer-3"})
+        hub._reconcile_terminal_owners(sessions=[promoted])
+        self.assertEqual(stopped, [])
+        self.assertIn("antigravity:11223344", hub._terminals)
+        self.assertEqual(events, [])
 
     def test_blocked_input_cause_detects_antigravity_question_picker_and_wrapped_footer(self) -> None:
         normal = (

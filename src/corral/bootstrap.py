@@ -8,7 +8,7 @@ import sys
 from corral import __version__
 
 _AGENT_ROOTS = {"list", "search", "show", "export", "share", "context", "plan", "describe", "diagnose"}
-_AGENT_ROOTS |= {"run", "skills", "send", "peers", "a2a"}
+_AGENT_ROOTS |= {"run", "skills", "peers"}
 _CORE_OR_RUNTIME_ROOTS = _AGENT_ROOTS | {
     "cache", "remote", "login", "logout", "whoami", "shim", "observer", "tcc",
     "update", "plugin", "internal", "flex", "_cursor-hook",
@@ -114,6 +114,35 @@ def main() -> None:
         plugin = plugins.resolve_command(argv[0])
         if plugin is not None:
             raise SystemExit(plugins.exec_plugin(plugin, argv))
+        disabled = plugins.resolve_disabled_command(argv[0])
+        if disabled is not None:
+            import json
+
+            from corral.cli_contract import EXIT_CONFLICT
+
+            enable_cmd = f"{corral_bin()} plugin enable {disabled['name']}"
+            if "--json" in argv or not sys.stdout.isatty():
+                print(
+                    json.dumps(
+                        error_envelope(
+                            "plugin_disabled",
+                            f"Plugin '{disabled['name']}' is installed but disabled (required for 'corral {argv[0]}').",
+                            hint=f"Enable it with: {enable_cmd}",
+                            next_commands=[enable_cmd],
+                        ),
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(
+                    f"Plugin '{disabled['name']}' is installed but disabled. Enable with:\n  {enable_cmd}",
+                    file=sys.stderr,
+                )
+            raise SystemExit(EXIT_CONFLICT)
+        if plugins.use_bundled_a2a(argv[0]):
+            from corral.agent_api import dispatch
+
+            raise SystemExit(dispatch(argv))
         path_bin = plugins.resolve_path_plugin(argv[0])
         if path_bin is not None:
             raise SystemExit(plugins.exec_path_plugin(path_bin, argv[1:]))

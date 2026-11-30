@@ -140,8 +140,17 @@ class HudControllerMixin:
         except Exception as exc:
             from corral import observe
 
-            observe.event("terminal_latest_failed", runtime=str(session.get("source") or ""),
-                          reason=type(exc).__name__)
+            fields = {
+                "runtime": str(session.get("source") or ""),
+                "client": "tui",
+                "reason": str(exc) if type(exc).__name__ == "PromptNavigationError" else type(exc).__name__,
+            }
+            detail = getattr(exc, "detail", None)
+            if detail:
+                fields["detail"] = detail
+            observe.event("terminal_latest_failed", **fields)
+            if type(exc).__name__ != "PromptNavigationError":
+                observe.log_exception("terminal_latest", exc)
 
     def jump_to_terminal_prompt(self, key: str, body: str, cell, message_index: int | None = None,
                                 token: str | None = None) -> None:
@@ -153,20 +162,32 @@ class HudControllerMixin:
         revision = self._prompt_navigation_revision
         pane = cell.embed_pane() if hasattr(cell, "embed_pane") else None
         if pane is not None and pane._uses_detail_window():
+            from corral import observe
             from corral.ui.session_hud import _one_line, prompt_identity
 
             session = self.store.find_session(key)
+            runtime = str((session or {}).get("source") or "")
             if session is None or cell.spec.session_key != key:
+                observe.event("prompt_navigation_failed", runtime=runtime, stage="preview",
+                              reason="prompt_unavailable", detail="session_missing_or_switched", client="tui")
                 return
             messages = self.store.peek_conversation(session, stale_ok=True)
             if messages is None or message_index is None or not 0 <= message_index < len(messages):
+                observe.event("prompt_navigation_failed", runtime=runtime, stage="preview",
+                              reason="prompt_unavailable", detail="preview_index_out_of_range", client="tui")
                 return
             selected = messages[message_index]
             if selected.role != "user" or _one_line(selected.text) != body:
+                observe.event("prompt_navigation_failed", runtime=runtime, stage="preview",
+                              reason="prompt_ambiguous", detail="preview_body_mismatch", client="tui")
                 return
             if token is not None and prompt_identity(messages, message_index) != token:
+                observe.event("prompt_navigation_failed", runtime=runtime, stage="preview",
+                              reason="prompt_stale", detail="preview_token_mismatch", client="tui")
                 return
             pane.reveal_detail_prompt(message_index)
+            observe.event("prompt_navigation_done", runtime=runtime, native=False, preview=True,
+                          client="tui", duration_ms=0)
             return
         previous = getattr(self, "_prompt_navigation_row", None)
         if previous is not None and previous[0] is not None:
@@ -222,7 +243,10 @@ class HudControllerMixin:
             # placeholder→real identity hops.
             name = str(self.store.hosted_name_for(key) or (session or {}).get("keepalive_name") or "")
             if not name or cell.spec.session_key != key:
-                raise PromptNavigationError("prompt_unavailable")
+                raise PromptNavigationError(
+                    "prompt_unavailable",
+                    detail="no_hosted_name" if not name else "pane_switched",
+                )
             stage = "identity"
             # Prefer the HUD's already-cached conversation to avoid a full
             # re-parse on every click; live sessions rewrite history constantly
@@ -307,16 +331,28 @@ class HudControllerMixin:
             from corral import observe
 
             observe.event("prompt_navigation_done", runtime=str((session or {}).get("source") or ""),
-                          native=offset == 0, duration_ms=round((time.monotonic() - started) * 1000))
+                          native=offset == 0, client="tui", duration_ms=round((time.monotonic() - started) * 1000))
         except Exception as exc:
             # Contain internal failures at this optional UI boundary. The clicked
             # row shows a brief reason (owner decision 2026-10-19); never a popup,
             # focus change or input impact. Diagnostics stay content-free.
             from corral import observe
 
-            reason = str(exc) if type(exc).__name__ == "PromptNavigationError" else type(exc).__name__
-            observe.event("prompt_navigation_failed", runtime=str((session or {}).get("source") or ""),
-                          stage=stage, reason=reason, duration_ms=round((time.monotonic() - started) * 1000))
+            is_nav_err = type(exc).__name__ == "PromptNavigationError"
+            reason = str(exc) if is_nav_err else type(exc).__name__
+            fields = {
+                "runtime": str((session or {}).get("source") or ""),
+                "stage": stage,
+                "reason": reason,
+                "client": "tui",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+            detail = getattr(exc, "detail", None)
+            if detail:
+                fields["detail"] = detail
+            observe.event("prompt_navigation_failed", **fields)
+            if not is_nav_err:
+                observe.log_exception("prompt_navigation", exc)
             try:
                 self.app.call_from_thread(self._finish_prompt_status, revision, reason)
             except Exception:

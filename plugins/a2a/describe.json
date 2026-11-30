@@ -1,0 +1,59 @@
+{
+  "commands": [
+    {
+      "name": "send",
+      "help": "Message another agent session in one step: the sender is named and a reply instruction is appended",
+      "risk": "write_local",
+      "args": [
+        {"flags": ["target"], "kwargs": {"help": "Complete runtime:id of the receiving session (from peers/search/show)"}},
+        {"flags": ["message"], "kwargs": {"nargs": "?", "help": "Message text (use --prompt-file for long or multiline text)"}},
+        {"flags": ["--prompt-file"], "kwargs": {"help": "Read the message from a UTF-8 file, or - for piped stdin"}},
+        {"flags": ["--from-agent"], "kwargs": {"help": "Sender runtime:id; omitted = auto-detect calling agent, none = unattributed"}},
+        {"flags": ["--no-reply-footer"], "kwargs": {"action": "store_true", "help": "Omit the default reply instruction (sender header still sent)"}},
+        {"flags": ["--ask", "--report-back"], "kwargs": {"dest": "report_back", "action": "store_true", "help": "Deliver the receiver's final answer back into your session once its turn ends"}},
+        {"flags": ["--no-report-back"], "kwargs": {"action": "store_true", "help": "Keep report-back disabled (default)"}},
+        {"flags": ["--on-busy"], "kwargs": {"choices": ["queue", "steer", "reject"], "default": "reject", "help": "Busy receiver policy: reject (default) or queue"}},
+        {"flags": ["--queue-timeout"], "kwargs": {"type": "int", "default": 120, "help": "Seconds a queued message may wait (1-120; default 120)"}},
+        {"flags": ["--idempotency-key"], "kwargs": {"help": "Stable key; identical retry returns the original run"}},
+        {"flags": ["--reply-to"], "kwargs": {"help": "Consume a parent run's reply grant and link into its chain"}},
+        {"flags": ["--new-chain"], "kwargs": {"action": "store_true", "help": "Start a new chain instead of consuming a reply grant"}},
+        {"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}}
+      ],
+      "examples": [
+        "corral send codex:019c1234 \"Please check the failing test in api.py\"",
+        "corral send claude:abc123 \"What is the current migration status?\" --ask"
+      ]
+    },
+    {
+      "name": "a2a status",
+      "help": "Show the A2A kill-switch, live sender/target occupancy and capacity limits",
+      "risk": "read",
+      "args": [{"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}}],
+      "examples": ["corral a2a status --compact"]
+    },
+    {
+      "name": "a2a ledger",
+      "help": "Aggregate existing A2A run records by sender, target and hour",
+      "risk": "read",
+      "args": [
+        {"flags": ["--hours"], "kwargs": {"type": "int", "default": 24, "help": "Look back 1-720 hours (default 24)"}},
+        {"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}}
+      ],
+      "examples": ["corral a2a ledger --hours 24 --compact"]
+    },
+    {
+      "name": "a2a pause",
+      "help": "Stop new peer sends and defer queued A2A input/report-back without failing accepted work",
+      "risk": "write",
+      "args": [{"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}}],
+      "examples": ["corral a2a pause"]
+    },
+    {
+      "name": "a2a resume",
+      "help": "Resume A2A messaging, recover unsettled queues and reconsider deferred report-back",
+      "risk": "write",
+      "args": [{"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}}],
+      "examples": ["corral a2a resume"]
+    }
+  ]
+}

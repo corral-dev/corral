@@ -2386,6 +2386,27 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "corral flex 需要 agentflex：请安装 Node.js（用于 npx），或运行 npm install -g agentflex",
     },
     "flex.launch_failed": {"en": "Could not start agentflex: {error}", "zh": "无法启动 agentflex：{error}"},
+    "action.plugins": {"en": "Plugins", "zh": "插件"},
+    "plugins.modal.title": {"en": "Plugins", "zh": "插件管理"},
+    "plugins.modal.hints": {
+        "en": "Space toggle/install · i install · u upgrade · x remove · d doctor --fix · Esc close",
+        "zh": "Space 启停/安装 · i 安装 · u 升级 · x 卸载 · d 诊断修复 · Esc 关闭",
+    },
+    "plugins.modal.confirm_remove": {
+        "en": "Remove plugin '{name}' (data preserved)? Press y to confirm, n/Esc to cancel",
+        "zh": "卸载插件「{name}」（保留数据）？按 y 确认，n 或 Esc 取消",
+    },
+    "plugins.empty": {"en": "No installed or official catalog plugins", "zh": "暂无已安装或官方插件"},
+    "plugins.state.disabled": {"en": "disabled", "zh": "已禁用"},
+    "plugins.state.available": {"en": "available", "zh": "可安装"},
+    "plugins.status.installing": {"en": "Installing {name}…", "zh": "正在安装 {name}…"},
+    "plugins.status.upgrading": {"en": "Upgrading {name}…", "zh": "正在升级 {name}…"},
+    "plugins.status.removing": {"en": "Removing {name}…", "zh": "正在卸载 {name}…"},
+    "plugins.status.repairing": {"en": "Running plugin doctor…", "zh": "正在诊断并修复插件…"},
+    "plugins.status.enabled": {"en": "Enabled {name}", "zh": "已启用 {name}"},
+    "plugins.status.disabled": {"en": "Disabled {name}", "zh": "已禁用 {name}"},
+    "plugins.status.refreshed": {"en": "Refreshed", "zh": "已刷新"},
+    "plugins.status.done": {"en": "Done", "zh": "已完成"},
 }
 
 _lang: str = DEFAULT_LANG

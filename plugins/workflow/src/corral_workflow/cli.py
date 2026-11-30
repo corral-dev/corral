@@ -19,10 +19,8 @@ import asyncio
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -64,10 +62,11 @@ from corral_workflow.routing import (
     build_effective_profiles,
     build_effective_targets,
 )
+from corral_workflow.rpc import cancel_workflow_run, run_rpc_stdio
 from corral_workflow.scanner import ensure_inventory_fresh, scan_local_inventory
 from corral_workflow.schema import validate_json
 from corral_workflow.state_bridge import ACTIVE_RUNTIME_IDS, caller_identity, corral_bin
-from corral_workflow.store import WorkflowStore, _pid_alive, utc_iso
+from corral_workflow.store import WorkflowStore, utc_iso
 
 # Single-source metadata exposed via ``corral describe workflow ...``.
 WORKFLOW_COMMANDS: list[dict[str, Any]] = [
@@ -443,6 +442,13 @@ def _build_parser(prog: str = "corral workflow") -> _ArgParser:
     p_run.add_argument(
         "--detach", action="store_true", help="Launch workflow in background and return wf_id immediately"
     )
+    p_run.add_argument(
+        "--max-runtime",
+        dest="max_runtime",
+        type=float,
+        default=None,
+        help="Optional runtime guardrail in seconds; pauses workflow when exceeded",
+    )
     p_run.add_argument("--wf-id", dest="wf_id", default=None, help=argparse.SUPPRESS)
     p_run.add_argument("--json", action="store_true", dest="json_mode")
     p_run.add_argument("--compact", action="store_true")
@@ -450,7 +456,9 @@ def _build_parser(prog: str = "corral workflow") -> _ArgParser:
     # -- list / status / graph / events / resume / cancel --
     p_list = sub.add_parser("list", help="List workflow runs")
     p_list.add_argument(
-        "--status", choices=["running", "waiting_input", "blocked", "completed", "failed", "cancelled"], default=None
+        "--status",
+        choices=["running", "paused", "interrupted", "waiting_input", "blocked", "completed", "failed", "cancelled"],
+        default=None,
     )
     p_list.add_argument("--limit", type=int, default=50)
     p_list.add_argument("--format", choices=["json", "tsv"], default=None)
@@ -502,6 +510,11 @@ def _build_parser(prog: str = "corral workflow") -> _ArgParser:
         action="store_true",
         dest="allow_script_change",
         help="Allow resuming with a modified script on disk (recomputes changed and downstream steps)",
+    )
+    p_res.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Start fresh agent sessions for incomplete steps instead of resuming interrupted sessions",
     )
     p_res.add_argument("--dry-run", action="store_true")
     p_res.add_argument("--json", action="store_true", dest="json_mode")
@@ -1107,7 +1120,7 @@ def _dispatch_parsed(
             argv = [
                 sys.executable,
                 "-m",
-                "corral",
+                "corral_workflow",
                 "workflow",
                 "--root",
                 str(store.root),
@@ -1141,13 +1154,17 @@ def _dispatch_parsed(
                     start_new_session=True,
                     close_fds=True,
                 )
+            pid = proc.pid
+            # Intentionally detached daemon outlives this CLI process; prevent Popen.__del__
+            # from emitting ResourceWarning or retaining the handle in subprocess._active.
+            proc._child_created = False
             return (
                 ok_envelope(
                     {
                         "wf_id": wf_id,
                         "name": wf_name,
                         "status": "starting",
-                        "pid": proc.pid,
+                        "pid": pid,
                         "log_path": str(logs_dir / f"{wf_id}.log"),
                     }
                 ),
@@ -1165,11 +1182,13 @@ def _dispatch_parsed(
                 cwd=args.cwd,
                 max_concurrency=args.max_concurrency,
                 wf_id=args.wf_id,
+                max_runtime_s=args.max_runtime,
             )
         )
         return ok_envelope({"workflow": run_rec}), None, None
 
     if cmd == "list":
+        store.reconcile_interrupted_runs()
         runs = store.list_workflow_runs(status=args.status, limit=args.limit)
         tsv = None
         if args.format == "tsv":
@@ -1183,10 +1202,12 @@ def _dispatch_parsed(
         return ok_envelope({"count": len(runs), "workflows": runs}), tsv, None
 
     if cmd == "status":
+        store.reconcile_interrupted_runs(args.wf_id)
         run_rec = store.get_workflow_run(args.wf_id)
         return ok_envelope({"workflow": run_rec}), None, None
 
     if cmd == "graph":
+        store.reconcile_interrupted_runs(args.wf_id)
         graph = store.get_graph(args.wf_id)
         ascii_text = render_graph_ascii(graph)
         if args.format == "ascii":
@@ -1294,6 +1315,7 @@ def _dispatch_parsed(
                 resume=True,
                 override_targets={k: str(v) for k, v in overrides.items()},
                 update_script_snapshot=bool(args.allow_script_change),
+                fresh_steps=bool(args.fresh),
             )
         )
         return ok_envelope({"workflow": resumed}), None, None
@@ -1315,51 +1337,14 @@ def _dispatch_parsed(
                 None,
                 None,
             )
-        res = store.request_cancel_workflow(args.wf_id, actor=actor)
-        wf_rec = res["workflow"]
-        owner_pid = res.get("owner_pid")
-        if not res["already_terminal"] and res["owner_alive"] and owner_pid:
-            try:
-                os.kill(owner_pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                pass
-            deadline = time.monotonic() + max(0.0, float(args.wait))
-            while time.monotonic() < deadline:
-                wf_rec = store.get_workflow_run(args.wf_id)
-                if wf_rec["status"] in {"cancelled", "completed", "failed"}:
-                    break
-                if not _pid_alive(owner_pid):
-                    wf_rec = store.finalize_cancelled_workflow(args.wf_id, actor=actor)
-                    break
-                time.sleep(0.05)
-            else:
-                wf_rec = store.get_workflow_run(args.wf_id)
-                if wf_rec["status"] not in {"cancelled", "completed", "failed"}:
-                    if not _pid_alive(owner_pid):
-                        wf_rec = store.finalize_cancelled_workflow(args.wf_id, actor=actor)
-                    elif args.force:
-                        try:
-                            os.kill(owner_pid, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            pass
-                        kill_deadline = time.monotonic() + 1.0
-                        while time.monotonic() < kill_deadline and _pid_alive(owner_pid):
-                            time.sleep(0.05)
-                        if not _pid_alive(owner_pid):
-                            wf_rec = store.finalize_cancelled_workflow(args.wf_id, actor=actor)
-        return (
-            ok_envelope(
-                {
-                    "workflow": wf_rec,
-                    "cancel_confirmed": wf_rec["status"] == "cancelled",
-                    "already_terminal": res["already_terminal"],
-                }
-            ),
-            None,
-            None,
+        cancelled = cancel_workflow_run(
+            store,
+            args.wf_id,
+            actor=actor,
+            wait=max(0.0, float(args.wait)),
+            force=bool(args.force),
         )
+        return ok_envelope(cancelled), None, None
 
     if cmd == "script":
         run_rec = store.get_workflow_run(args.wf_id)
@@ -1581,7 +1566,14 @@ def entrypoint(argv: list[str] | None = None) -> int:
     if raw and raw[0] in {"workflow", "wf"}:
         prog = f"corral {raw[0]}"
         raw = raw[1:]
-    elif raw[:1] == ["describe"]:
+    if "--rpc-stdio" in raw:
+        root_arg: str | None = None
+        if "--root" in raw:
+            idx = raw.index("--root")
+            if idx + 1 < len(raw):
+                root_arg = raw[idx + 1]
+        return run_rpc_stdio(WorkflowStore(root_arg))
+    if raw[:1] == ["describe"]:
         print(json.dumps({"commands": WORKFLOW_COMMANDS}, ensure_ascii=False, indent=2))
         return EXIT_OK
     return main(raw, prog=prog)

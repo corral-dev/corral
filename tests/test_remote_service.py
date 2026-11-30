@@ -126,9 +126,12 @@ class FakeHub:
     def delete_session(self, key: str):
         raise ActionError(protocol.E_NOT_FOUND, "会话不在了")
 
-    def export_session(self, key: str):
+    def export_session(self, key: str, *, include_legacy_json: bool = False):
         self._record("export_session", key)
-        return {"path": f"/tmp/corral-share/{key}.json"}
+        payload = {"path": f"/tmp/corral-share/{key}.jsonl"}
+        if include_legacy_json:
+            payload["json"] = '{"ok":true}'
+        return payload
 
 
 class RemoteServiceTests(unittest.TestCase):
@@ -778,13 +781,14 @@ class RemoteServiceTests(unittest.TestCase):
         self.sent.clear()
         self.service.handle(
             connection,
-            protocol.request(9, protocol.M_SESSION_EXPORT, {"key": "codex:abc"}),
+            protocol.request(9, protocol.M_SESSION_EXPORT, {"key": "codex:abc", "format": "path"}),
         )
         self.assertEqual(self.sent, [])
         self.assertEqual(len(data_sent), 1)
         self.assertTrue(data_sent[0]["ok"])
-        self.assertEqual(data_sent[0]["d"], {"path": "/tmp/corral-share/codex:abc.json"})
-        self.assertNotIn("json", data_sent[0]["d"])
+        self.assertEqual(data_sent[0]["d"], {"path": "/tmp/corral-share/codex:abc.jsonl"})
+        legacy = self._call(self._paired(), protocol.M_SESSION_EXPORT, {"key": "codex:abc"})
+        self.assertEqual(legacy["d"], {"path": "/tmp/corral-share/codex:abc.jsonl", "json": '{"ok":true}'})
 
         full = self._paired()
         rejected = self._call(full, protocol.M_SESSION_EXPORT, {"key": "shell:1"})

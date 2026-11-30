@@ -38,6 +38,8 @@ from corral.remote.command_receipts import (
     digest_for_text,
     new_host_run_id,
 )
+from corral.remote.plugin_rpc import PluginRpcManager
+from corral.remote.plugins_hub import PluginHub
 from corral.remote.quotas import QuotaHub
 from corral.remote.sessions import (
     MESSAGE_PAGE_LIMIT,
@@ -89,6 +91,10 @@ _READONLY_METHODS = frozenset(
         protocol.M_QUOTAS_SNAPSHOT,
         protocol.M_QUOTAS_WATCH,
         protocol.M_QUOTAS_UNWATCH,
+        protocol.M_PLUGIN_LIST,
+        protocol.M_PLUGIN_WATCH,
+        protocol.M_PLUGIN_UNWATCH,
+        protocol.M_PLUGIN_DOCTOR,
     }
 )
 
@@ -216,6 +222,7 @@ _CONCURRENT_READ_METHODS = frozenset(
         protocol.M_SESSIONS_LIST,
         protocol.M_SESSION_EXPORT,
         protocol.M_QUOTAS_SNAPSHOT,
+        protocol.M_PLUGIN_LIST,
     }
 )
 # Concurrent slow reads one connection may run. Excess requests get a retryable
@@ -310,6 +317,9 @@ _MAX_STARTUP_QUERIES = 8
 _INDEX_INDEPENDENT_METHODS = frozenset({
     protocol.M_HELLO, protocol.M_PAIR, protocol.M_RUNTIMES_LIST,
     protocol.M_QUOTAS_SNAPSHOT, protocol.M_QUOTAS_WATCH, protocol.M_QUOTAS_UNWATCH,
+    protocol.M_PLUGIN_LIST, protocol.M_PLUGIN_WATCH, protocol.M_PLUGIN_UNWATCH,
+    protocol.M_PLUGIN_SET_ENABLED, protocol.M_PLUGIN_INSTALL, protocol.M_PLUGIN_UPGRADE,
+    protocol.M_PLUGIN_REMOVE, protocol.M_PLUGIN_DOCTOR,
 })
 
 # Concurrent control planes one device key may hold (several app instances on
@@ -349,16 +359,31 @@ def _superseded_by(connection: Connection, existing) -> list[Connection]:
 
 
 class RemoteService:
-    def __init__(self, hub: SessionHub | None = None, *, quotas: QuotaHub | None = None) -> None:
+    def __init__(
+        self,
+        hub: SessionHub | None = None,
+        *,
+        quotas: QuotaHub | None = None,
+        plugins_hub: PluginHub | None = None,
+    ) -> None:
         self.hub = hub or SessionHub(
             on_event=self._dispatch_event,
             title_spawn_fn=default_title_spawn_fn,
         )
         if hub is not None:
             hub._on_event = self._dispatch_event
+        self._explicit_quotas = quotas is not None
         self.quotas = quotas or QuotaHub(on_event=self._dispatch_event)
         if quotas is not None:
             quotas._on_event = self._dispatch_event
+        self.plugins_hub = plugins_hub or PluginHub(
+            on_event=self._dispatch_event,
+            on_capabilities_changed=self._broadcast_plugin_capabilities,
+        )
+        if plugins_hub is not None:
+            plugins_hub._on_event = self._dispatch_event
+            plugins_hub._on_capabilities_changed = self._broadcast_plugin_capabilities
+        self._plugin_rpc = PluginRpcManager(on_event=self._dispatch_event)
         self.state = remote_config.load_state()
         # 服务自持「上次加载」mtime：模块全局会被同进程的 remove_device 写脏，
         # 不能用来判断「磁盘是否相对我这份快照变了」。
@@ -372,6 +397,7 @@ class RemoteService:
         self.receipts = CommandReceiptStore(self.host_run_id)
         self._input_slots = threading.BoundedSemaphore(32)
         self._prompt_slots = threading.BoundedSemaphore(4)
+        self._quota_slots = threading.BoundedSemaphore(4)
         self._startup_slots = threading.BoundedSemaphore(_MAX_STARTUP_QUERIES)
         # Process-wide admission for generated-history/image/search reads.
         # Saturation refuses immediately; no waiter queue is created.
@@ -715,6 +741,11 @@ class RemoteService:
             self.hub.unwatch_layout()
         elif channel == protocol.CH_QUOTAS:
             self.quotas.unwatch()
+        elif channel == "workflows" or channel.startswith("workflow:"):
+            with self._lock:
+                still_watched = bool(self._subscribers.get(channel))
+            if not still_watched:
+                self._plugin_rpc.notify_channel_empty(channel)
         elif channel.startswith("screen:"):
             self.hub.unwatch_screen(channel[len("screen:") :])
         elif channel.startswith("term:"):
@@ -840,13 +871,19 @@ class RemoteService:
         if not connection.paired:
             raise ActionError(protocol.E_UNAUTHORIZED, t("remote.err.device_not_paired"))
         wait_ready = getattr(self.hub, "wait_ready", None)
-        if (method not in _INDEX_INDEPENDENT_METHODS
-                and wait_ready is not None and not wait_ready(0)):
+        if (
+            method not in _INDEX_INDEPENDENT_METHODS
+            and not self._plugin_rpc.handles(method)
+            and wait_ready is not None
+            and not wait_ready(0)
+        ):
             raise ActionError(protocol.E_UNAVAILABLE, t("remote.err.host_starting"))
         if connection.access == "readonly" and (
-            method not in _READONLY_METHODS or shell_terminal.is_shell_key(params.get("key"))
+            (method not in _READONLY_METHODS and not self._plugin_rpc.is_readonly_method(method))
+            or shell_terminal.is_shell_key(params.get("key"))
         ):
-            raise ActionError(protocol.E_UNAUTHORIZED, t("remote.err.readonly"))
+            code = protocol.E_FORBIDDEN if method.startswith("plugin.") else protocol.E_UNAUTHORIZED
+            raise ActionError(code, t("remote.err.readonly"))
         _reject_misplaced_shell_keys(method, params)
         if method in _CONFIRM_METHODS and not bool(params.get("confirm")):
             raise ActionError(
@@ -1167,6 +1204,26 @@ class RemoteService:
                 self._prompt_slots.release()
                 inbound(protocol.error(int(message.get("id") or 0), "unavailable", t("remote.err.prompt_unavailable")))
             return
+        if (message.get("t") == "req" and isinstance(params, dict)
+                and method == protocol.M_QUOTAS_SNAPSHOT and bool(params.get("refresh"))):
+            inbound = reply if reply is not None else connection.send
+            req_id = int(message.get("id") or 0)
+            if not self._quota_slots.acquire(blocking=False):
+                inbound(protocol.error(req_id, protocol.E_UNAVAILABLE, t("remote.err.action_rate_limited")))
+                return
+
+            def run_quota_refresh():
+                try:
+                    self._handle_request(connection, message, reply=inbound)
+                finally:
+                    self._quota_slots.release()
+
+            try:
+                threading.Thread(target=run_quota_refresh, daemon=True, name="remote-quota-snapshot").start()
+            except RuntimeError:
+                self._quota_slots.release()
+                inbound(protocol.error(req_id, protocol.E_UNAVAILABLE, t("remote.err.action_rate_limited")))
+            return
         self._handle_request(connection, message, reply=reply)
 
     def _defer_startup_query(self, connection: Connection, message: dict, wait_ready, *, reply=None) -> None:
@@ -1251,8 +1308,26 @@ class RemoteService:
         self._check_access(connection, method, params)
         handler = _HANDLERS.get(method)
         if handler is None:
+            if self._plugin_rpc.handles(method):
+                return self._invoke_plugin_rpc(connection, method, params)
             raise NotImplementedError(method)
         return handler(self, connection, params)
+
+    def _invoke_plugin_rpc(self, connection: Connection, method: str, params: dict):
+        readonly = connection.access == "readonly"
+        data = self._plugin_rpc.call(method, params, readonly=readonly)
+        sub = self._plugin_rpc.subscription_action(method, params)
+        if sub is not None:
+            kind, channel = sub
+            if kind == "subscribe":
+                self._subscribe(connection, channel)
+            elif kind == "unsubscribe":
+                self._unsubscribe(connection, channel)
+                with self._lock:
+                    still_watched = bool(self._subscribers.get(channel))
+                if not still_watched:
+                    self._plugin_rpc.notify_channel_empty(channel)
+        return data
 
     # -- 具体方法 ---------------------------------------------------------
 
@@ -1362,7 +1437,8 @@ class RemoteService:
                 protocol.CAPABILITY_PROJECT_SHELL: True,
                 protocol.CAPABILITY_SESSION_EXPORT: True,
                 protocol.CAPABILITY_CHAT_STREAMING: True,
-                protocol.CAPABILITY_QUOTAS: True,
+                protocol.CAPABILITY_QUOTAS: self._subswap_plugin_enabled(),
+                protocol.CAPABILITY_PLUGIN_MANAGEMENT: True,
                 "plugins": self._remote_plugin_capabilities(),
             },
         }
@@ -2236,7 +2312,10 @@ class RemoteService:
         }
 
     def _session_export(self, connection: Connection, params: dict):
-        return self.hub.export_session(_key(params))
+        export_format = params.get("format")
+        if export_format not in (None, "path"):
+            raise ActionError(protocol.E_USAGE, "Unsupported session export format.")
+        return self.hub.export_session(_key(params), include_legacy_json=export_format is None)
 
     def _projects_list(self, connection: Connection, params: dict):
         return {"projects": self.hub.projects()}
@@ -2244,14 +2323,35 @@ class RemoteService:
     def stop(self) -> None:
         """Stop auxiliary hubs owned by RemoteService."""
         self.quotas.stop()
+        self.plugins_hub.stop()
+        self._plugin_rpc.stop()
 
     def _runtimes_list(self, connection: Connection, params: dict):
         return {"runtimes": self.hub.runtimes()}
 
+    def _subswap_plugin_enabled(self) -> bool:
+        if self._explicit_quotas:
+            return True
+        return "subswap" in self._remote_plugin_capabilities()
+
     def _quotas_snapshot(self, connection: Connection, params: dict):
+        if not self._subswap_plugin_enabled():
+            return {
+                "available": False,
+                "reason": "plugin_disabled",
+                "error": "Subswap plugin is not enabled on this host.",
+                "fetched_at": time.time(),
+            }
         return self.quotas.snapshot(refresh=bool(params.get("refresh")))
 
     def _quotas_watch(self, connection: Connection, params: dict):
+        if not self._subswap_plugin_enabled():
+            return {
+                "available": False,
+                "reason": "plugin_disabled",
+                "error": "Subswap plugin is not enabled on this host.",
+                "fetched_at": time.time(),
+            }
         with self._lock:
             if connection.closed:
                 return {
@@ -2261,36 +2361,99 @@ class RemoteService:
                     "fetched_at": time.time(),
                 }
             newly_subscribed = self._subscribe_locked(connection, protocol.CH_QUOTAS)
+        want_refresh = bool(params.get("refresh"))
         if not newly_subscribed:
-            return self.quotas.snapshot(refresh=bool(params.get("refresh")))
+            return (
+                self.quotas.snapshot(refresh=True)
+                if want_refresh
+                else self.quotas.fast_snapshot()
+            )
 
-        needs_cold, cached = self.quotas.watch_subscribe()
-        if not needs_cold and cached is not None:
-            return cached
-
-        def _warm() -> None:
-            try:
-                payload = self.quotas.snapshot(refresh=True)
-            except Exception as exc:
-                payload = {
-                    "available": False,
-                    "reason": "error",
-                    "error": str(exc),
-                    "fetched_at": time.time(),
-                }
-            self._dispatch_event(protocol.CH_QUOTAS, payload)
-
-        threading.Thread(target=_warm, daemon=True, name="corral-quota-warm").start()
-        return cached or {
-            "available": True,
-            "pending": True,
-            "fetched_at": time.time(),
-        }
+        needs_refresh, cached = self.quotas.watch_subscribe()
+        payload = cached if cached is not None else self.quotas.fast_snapshot()
+        if payload.get("available") and (needs_refresh or want_refresh):
+            self.quotas.trigger_background_refresh(prev_payload=payload)
+        return payload
 
     def _quotas_unwatch(self, connection: Connection, params: dict):
         if self._unsubscribe(connection, protocol.CH_QUOTAS):
             self.quotas.unwatch()
         return {"ok": True}
+
+    def _broadcast_plugin_capabilities(self, plugin_caps: dict) -> None:
+        quotas_enabled = self._explicit_quotas or ("subswap" in plugin_caps)
+        if not quotas_enabled:
+            self.quotas.stop()
+        message = protocol.event(
+            protocol.CH_CAPABILITIES,
+            {
+                "capabilities": {
+                    "plugins": plugin_caps,
+                    protocol.CAPABILITY_QUOTAS: quotas_enabled,
+                }
+            },
+        )
+        with self._lock:
+            targets = list(self._connections)
+        for conn in targets:
+            if conn.closed or not conn.paired:
+                continue
+            try:
+                conn.emit(message, data=False)
+            except Exception:
+                continue
+
+    def _plugin_list(self, connection: Connection, params: dict):
+        del connection, params
+        return self.plugins_hub.snapshot()
+
+    def _plugin_watch(self, connection: Connection, params: dict):
+        del params
+        with self._lock:
+            if not connection.closed:
+                self._subscribe_locked(connection, protocol.CH_PLUGINS)
+        return self.plugins_hub.snapshot()
+
+    def _plugin_unwatch(self, connection: Connection, params: dict):
+        del params
+        self._unsubscribe(connection, protocol.CH_PLUGINS)
+        return {"ok": True}
+
+    def _plugin_set_enabled(self, connection: Connection, params: dict):
+        del connection
+        return self.plugins_hub.set_enabled(
+            str(params.get("name") or ""),
+            enabled=bool(params.get("enabled")),
+        )
+
+    def _plugin_install(self, connection: Connection, params: dict):
+        del connection
+        raw_ver = params.get("version")
+        return self.plugins_hub.start_install(
+            str(params.get("spec") or ""),
+            version=str(raw_ver) if raw_ver else None,
+        )
+
+    def _plugin_upgrade(self, connection: Connection, params: dict):
+        del connection
+        raw_name = params.get("name")
+        return self.plugins_hub.start_upgrade(
+            str(raw_name) if raw_name else None,
+            all_plugins=bool(params.get("all")),
+        )
+
+    def _plugin_remove(self, connection: Connection, params: dict):
+        del connection
+        return self.plugins_hub.remove(
+            str(params.get("name") or ""),
+            purge_state=bool(params.get("purge_state")),
+        )
+
+    def _plugin_doctor(self, connection: Connection, params: dict):
+        fix = bool(params.get("fix"))
+        if fix and connection.access == "readonly":
+            raise ActionError(protocol.E_FORBIDDEN, t("remote.err.readonly"))
+        return self.plugins_hub.doctor(fix=fix)
 
     def _search(self, connection: Connection, params: dict):
         return {"sessions": self.hub.list_sessions(query=str(params.get("q") or ""), limit=100)}
@@ -2489,6 +2652,14 @@ _HANDLERS = {
     protocol.M_QUOTAS_SNAPSHOT: RemoteService._quotas_snapshot,
     protocol.M_QUOTAS_WATCH: RemoteService._quotas_watch,
     protocol.M_QUOTAS_UNWATCH: RemoteService._quotas_unwatch,
+    protocol.M_PLUGIN_LIST: RemoteService._plugin_list,
+    protocol.M_PLUGIN_WATCH: RemoteService._plugin_watch,
+    protocol.M_PLUGIN_UNWATCH: RemoteService._plugin_unwatch,
+    protocol.M_PLUGIN_SET_ENABLED: RemoteService._plugin_set_enabled,
+    protocol.M_PLUGIN_INSTALL: RemoteService._plugin_install,
+    protocol.M_PLUGIN_UPGRADE: RemoteService._plugin_upgrade,
+    protocol.M_PLUGIN_REMOVE: RemoteService._plugin_remove,
+    protocol.M_PLUGIN_DOCTOR: RemoteService._plugin_doctor,
     protocol.M_SEARCH: RemoteService._search,
     protocol.M_SEARCH_FULLTEXT: RemoteService._search_fulltext,
     protocol.M_PUSH_REGISTER: RemoteService._push_register,

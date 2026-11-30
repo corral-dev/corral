@@ -35,6 +35,7 @@ from corral.cli_contract import (
     state_dir,
     tsv_cell,
 )
+from corral.skill_sync import plugin_skills_status, sync_plugin_skills, unsync_plugin_skills
 from corral.state_contracts import (
     acquire_host_lease,
     list_hidden_sessions,
@@ -89,6 +90,18 @@ OFFICIAL_PLUGINS: dict[str, dict[str, Any]] = {
         "commands": ("workflow", "wf"),
         "description": "Multi-stage Python workflow orchestration, capability routing, and playbooks.",
         "repo_subdir": "plugins/workflow",
+        "default_repo": "corral-dev/corral",
+    },
+    "a2a": {
+        "commands": ("a2a", "send"),
+        "description": "Agent-to-agent peer messaging, capacity guards, kill-switch, and audit controls.",
+        "repo_subdir": "plugins/a2a",
+        "default_repo": "corral-dev/corral",
+    },
+    "subswap": {
+        "commands": ("quotas",),
+        "description": "Read-only Subswap quota monitoring for Mac, iPhone, and CLI.",
+        "repo_subdir": "plugins/subswap",
         "default_repo": "corral-dev/corral",
     },
 }
@@ -420,6 +433,21 @@ def resolve_command(cmd: str, *, root: Path | str | None = None) -> dict[str, An
     return result
 
 
+def resolve_disabled_command(cmd: str, *, root: Path | str | None = None) -> dict[str, Any] | None:
+    """Resolve an installed-but-disabled plugin claiming top-level command ``cmd``."""
+    if not cmd or cmd in RESERVED_COMMANDS:
+        return None
+    index = load_index(root)
+    for plugin_name, entry in sorted((index.get("plugins") or {}).items()):
+        if not isinstance(entry, dict) or entry.get("enabled", True):
+            continue
+        if cmd in (entry.get("commands") or []):
+            result = dict(entry)
+            result["name"] = plugin_name
+            return result
+    return None
+
+
 def resolve_path_plugin(cmd: str) -> str | None:
     """Resolve a standalone ``corral-<cmd>`` binary on ``PATH`` (e.g. external tools)."""
     if not cmd or cmd in RESERVED_COMMANDS or not _CMD_RE.match(cmd):
@@ -613,15 +641,31 @@ def _find_official_source(name: str) -> Path | None:
     try:
         import corral
 
-        # Checkout layout: cli/src/corral/__init__.py -> cli/plugins/<name>
         pkg_file = Path(corral.__file__ or "").resolve()
-        repo_root = pkg_file.parent.parent.parent
-        cand = repo_root / info["repo_subdir"]
-        if (cand / "plugin.json").is_file():
-            return cand.resolve()
+        # Wheels install sources next to the package. Editable checkouts keep
+        # them one level above the src/ directory.
+        package_root = pkg_file.parent.parent
+        roots = [package_root]
+        if package_root.name == "src" and (package_root.parent / "pyproject.toml").is_file():
+            roots.append(package_root.parent)
+        for root in roots:
+            cand = root / info["repo_subdir"]
+            if (cand / "plugin.json").is_file():
+                return cand.resolve()
     except Exception:
         pass
     return None
+
+
+def use_bundled_a2a(command: str, *, root: Path | str | None = None) -> bool:
+    if command not in OFFICIAL_PLUGINS["a2a"]["commands"]:
+        return False
+    index = load_index(root)
+    return (
+        "a2a" not in index.get("plugins", {})
+        and command not in index.get("commands", {})
+        and _find_official_source("a2a") is not None
+    )
 
 
 def _discover_console_script(src_dir: Path) -> str | None:
@@ -652,13 +696,25 @@ def _write_editable_launcher(
     script = (
         f"#!{python_exe}\n"
         "from __future__ import annotations\n"
-        "import sys\n"
-        f"sys.path.insert(0, {str(src_root)!r})\n"
+        "import os, sys\n"
+        f"source = {str(src_root)!r}\n"
+        "sys.path.insert(0, source)\n"
+        "previous = os.environ.get('PYTHONPATH')\n"
+        "os.environ['PYTHONPATH'] = source + (os.pathsep + previous if previous else '')\n"
         f"from {mod_name} import {func_name}\n"
         "if __name__ == '__main__':\n"
         f"    raise SystemExit({func_name}())\n"
     )
     _atomic_write_text(bin_path, script, mode=0o755)
+
+
+def _remove_plugin_venv(plugin_dir: Path, root: Path, *, name: str) -> None:
+    link = plugin_dir / ".venv"
+    if not link.is_symlink():
+        return
+    target = link.resolve()
+    if target.parent == (root / ".venvs").resolve() and target.name.startswith(f"{name}-"):
+        shutil.rmtree(target, ignore_errors=True)
 
 
 def _write_venv_launcher(bin_path: Path, *, venv_bin: Path, target_name: str, entry_target: str | None) -> None:
@@ -750,6 +806,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _make_copied_dirs_writable(root: Path) -> None:
+    for directory, _, _ in os.walk(root):
+        path = Path(directory)
+        path.chmod(stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+
+
 def _copy_if_exists(src: Path, dst: Path) -> None:
     if src.is_file():
         _atomic_write_text(dst, src.read_text(encoding="utf-8"), mode=0o600)
@@ -757,6 +819,7 @@ def _copy_if_exists(src: Path, dst: Path) -> None:
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(src, dst)
+        _make_copied_dirs_writable(dst)
 
 
 def install_plugin(
@@ -765,6 +828,7 @@ def install_plugin(
     editable: bool = False,
     dry_run: bool = False,
     python_exe: str | None = None,
+    sync_skills: bool = True,
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Install a plugin from an official name or local directory into ``plugins/``."""
@@ -776,9 +840,7 @@ def install_plugin(
     src_dir: Path | None = None
     is_official = raw_spec in OFFICIAL_PLUGINS
     cand = Path(raw_spec).expanduser()
-    if cand.exists():
-        src_dir = cand.resolve()
-    elif is_official:
+    if is_official:
         src_dir = _find_official_source(raw_spec)
         if src_dir is None:
             info = OFFICIAL_PLUGINS[raw_spec]
@@ -791,6 +853,8 @@ def install_plugin(
                     "CORRAL_PLUGIN_SOURCE_DIR to the plugins directory."
                 ),
             )
+    elif cand.is_dir():
+        src_dir = cand.resolve()
     else:
         raise PluginError("not_found", f"Unknown plugin or missing directory: {raw_spec}", EXIT_NOT_FOUND)
 
@@ -800,6 +864,8 @@ def install_plugin(
     raw_manifest = _read_json(manifest_path)
     validated = validate_manifest(raw_manifest, src_dir, require_entrypoint=False)
     name = validated["name"]
+    if is_official and name != raw_spec:
+        raise PluginError("invalid_manifest", f"Expected official plugin {raw_spec!r}, found {name!r}.", EXIT_USAGE)
 
     # Check command conflicts against other currently enabled plugins before staging.
     current_index = load_index(p_root)
@@ -814,7 +880,10 @@ def install_plugin(
 
     dest_dir = p_root / name
     if dry_run:
-        return {
+        dry_skill_sync: dict[str, Any] | None = None
+        if sync_skills and validated["skills_dir"]:
+            dry_skill_sync = sync_plugin_skills(name, validated["skills_dir"], dry_run=True)
+        out_dry: dict[str, Any] = {
             "action": "install",
             "dry_run": True,
             "name": name,
@@ -824,11 +893,16 @@ def install_plugin(
             "target": str(dest_dir),
             "commands": validated["commands"],
         }
+        if dry_skill_sync is not None:
+            out_dry["skill_sync"] = dry_skill_sync
+        return out_dry
 
     p_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     staging = p_root / f".staging-{name}-{os.getpid()}-{int(time.time() * 1000)}"
     staging.mkdir(parents=True, exist_ok=True, mode=0o700)
     backup: Path | None = None
+    new_venv: Path | None = None
+    activated = False
     try:
         chosen_py = python_exe or sys.executable
         bin_dir = staging / "bin"
@@ -860,11 +934,23 @@ def install_plugin(
                 )
             source_meta: dict[str, Any] = {"type": "editable", "path": str(src_dir), "python": chosen_py}
         elif validated["runtime"] == "python-venv" and (src_dir / "pyproject.toml").is_file():
-            venv_dir = staging / ".venv"
-            _provision_isolated_venv(venv_dir, src_dir, python_exe=chosen_py, editable=False)
+            venv_root = (p_root / ".venvs").resolve()
+            venv_root.mkdir(mode=0o700, exist_ok=True)
+            new_venv = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=venv_root))
+            # Build backends write artifacts beside pyproject.toml. Leave
+            # the bundled or explicitly selected source untouched.
+            with tempfile.TemporaryDirectory(prefix=".build-", dir=staging) as scratch:
+                build_src = Path(scratch) / "source"
+                shutil.copytree(
+                    src_dir, build_src,
+                    ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", "build", "dist", "*.egg-info"),
+                )
+                _make_copied_dirs_writable(build_src)
+                _provision_isolated_venv(new_venv, build_src, python_exe=chosen_py, editable=False)
+            (staging / ".venv").symlink_to(new_venv, target_is_directory=True)
             _write_venv_launcher(
                 entry_dst,
-                venv_bin=venv_dir / "bin",
+                venv_bin=new_venv / "bin",
                 target_name=Path(entry_rel).name,
                 entry_target=console_target,
             )
@@ -877,6 +963,8 @@ def install_plugin(
             os.chmod(entry_dst, 0o755)
             source_meta = {"type": "binary", "path": str(src_dir), "sha256": _sha256_file(entry_dst)}
 
+        if is_official:
+            source_meta["official_name"] = raw_spec
         manifest_out = dict(raw_manifest)
         manifest_out["enabled"] = True
         manifest_out["source"] = source_meta
@@ -897,29 +985,41 @@ def install_plugin(
                 shutil.rmtree(backup)
             os.replace(dest_dir, backup)
         os.replace(staging, dest_dir)
+        activated = True
         index = rebuild_index(p_root)
         if backup is not None and backup.exists():
+            _remove_plugin_venv(backup, p_root, name=name)
             shutil.rmtree(backup, ignore_errors=True)
     except Exception:
-        if backup is not None and backup.exists() and not dest_dir.exists():
-            try:
-                os.replace(backup, dest_dir)
-            except OSError:
-                pass
+        if activated:
+            os.replace(dest_dir, staging)
+            activated = False
+        if backup is not None and backup.exists():
+            os.replace(backup, dest_dir)
         raise
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+        if new_venv is not None and not activated:
+            shutil.rmtree(new_venv, ignore_errors=True)
 
-    return {
+    skill_sync_result: dict[str, Any] | None = None
+    installed_entry = index["plugins"][name]
+    if sync_skills and installed_entry.get("skills_dir"):
+        skill_sync_result = sync_plugin_skills(name, installed_entry["skills_dir"], dry_run=False)
+
+    out_install: dict[str, Any] = {
         "action": "install",
         "dry_run": False,
         "name": name,
         "version": validated["version"],
         "mode": "editable" if editable else validated["runtime"],
         "target": str(dest_dir),
-        "commands": index["plugins"][name]["commands"],
+        "commands": installed_entry["commands"],
     }
+    if skill_sync_result is not None:
+        out_install["skill_sync"] = skill_sync_result
+    return out_install
 
 
 def upgrade_plugin(
@@ -927,6 +1027,7 @@ def upgrade_plugin(
     *,
     all_plugins: bool = False,
     dry_run: bool = False,
+    sync_skills: bool = True,
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
@@ -941,20 +1042,31 @@ def upgrade_plugin(
         if not isinstance(entry, dict):
             raise PluginError("not_found", f"Plugin {pname!r} is not installed.", EXIT_NOT_FOUND)
         src = entry.get("source") or {}
-        src_path = src.get("path")
-        if not src_path:
+        source_spec = src.get("official_name") or src.get("path")
+        if not source_spec:
             raise PluginError(
                 "upgrade_unavailable",
                 f"Plugin {pname!r} has no recorded source path.",
                 EXIT_USAGE,
             )
+        was_enabled = bool(entry.get("enabled", True))
         res = install_plugin(
-            str(src_path),
+            str(source_spec),
             editable=src.get("type") == "editable",
             dry_run=dry_run,
             python_exe=src.get("python"),
+            sync_skills=sync_skills and was_enabled,
             root=p_root,
         )
+        if not was_enabled and not dry_run:
+            manifest_path = p_root / pname / "plugin.json"
+            if manifest_path.is_file():
+                raw_m = _read_json(manifest_path)
+                raw_m["enabled"] = False
+                _atomic_write_json(manifest_path, raw_m, mode=0o600)
+                rebuild_index(p_root)
+            if sync_skills:
+                res["skill_sync"] = unsync_plugin_skills(pname, entry.get("skills_dir"), dry_run=False)
         results.append(res)
     return {"action": "upgrade", "dry_run": dry_run, "plugins": results}
 
@@ -964,19 +1076,28 @@ def remove_plugin(
     *,
     purge_state: bool = False,
     dry_run: bool = False,
+    sync_skills: bool = True,
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
     dest_dir = p_root / name
     if not dest_dir.exists():
         raise PluginError("not_found", f"Plugin {name!r} is not installed.", EXIT_NOT_FOUND)
+    skills_dir: str | None = None
+    manifest_path = dest_dir / "plugin.json"
+    if manifest_path.is_file():
+        try:
+            validated = validate_manifest(_read_json(manifest_path), dest_dir, require_entrypoint=False)
+            skills_dir = validated.get("skills_dir")
+        except (OSError, ValueError, PluginError):
+            skills_dir = None
     removed_state: list[str] = []
     if purge_state and name == "workflow":
         wf_root = Path(os.environ.get("CORRAL_WORKFLOW_ROOT") or (config_home() / "workflows")).expanduser()
         if wf_root.exists():
             removed_state.append(str(wf_root))
     if dry_run:
-        return {
+        out_rm_dry: dict[str, Any] = {
             "action": "remove",
             "dry_run": True,
             "name": name,
@@ -984,13 +1105,20 @@ def remove_plugin(
             "purge_state": purge_state,
             "state_paths": removed_state,
         }
+        if sync_skills:
+            out_rm_dry["skill_sync"] = unsync_plugin_skills(name, skills_dir, dry_run=True)
+        return out_rm_dry
+    skill_sync_result: dict[str, Any] | None = None
+    if sync_skills:
+        skill_sync_result = unsync_plugin_skills(name, skills_dir, dry_run=False)
+    _remove_plugin_venv(dest_dir, p_root, name=name)
     shutil.rmtree(dest_dir)
     if purge_state:
         unregister_hidden_session(owner=name)
         for sp in removed_state:
             shutil.rmtree(sp, ignore_errors=True)
     rebuild_index(p_root)
-    return {
+    out_rm: dict[str, Any] = {
         "action": "remove",
         "dry_run": False,
         "name": name,
@@ -998,6 +1126,9 @@ def remove_plugin(
         "purge_state": purge_state,
         "state_paths": removed_state,
     }
+    if skill_sync_result is not None:
+        out_rm["skill_sync"] = skill_sync_result
+    return out_rm
 
 
 def set_plugin_enabled(
@@ -1005,6 +1136,7 @@ def set_plugin_enabled(
     *,
     enabled: bool,
     dry_run: bool = False,
+    sync_skills: bool = True,
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
@@ -1027,12 +1159,22 @@ def set_plugin_enabled(
         raw["enabled"] = bool(enabled)
         _atomic_write_json(manifest_path, raw, mode=0o600)
         rebuild_index(p_root)
-    return {
+    skill_sync_result: dict[str, Any] | None = None
+    if sync_skills:
+        if enabled:
+            if validated.get("skills_dir"):
+                skill_sync_result = sync_plugin_skills(name, validated["skills_dir"], dry_run=dry_run)
+        else:
+            skill_sync_result = unsync_plugin_skills(name, validated.get("skills_dir"), dry_run=dry_run)
+    out_toggle: dict[str, Any] = {
         "action": "enable" if enabled else "disable",
         "dry_run": dry_run,
         "name": name,
         "enabled": bool(enabled),
     }
+    if skill_sync_result is not None:
+        out_toggle["skill_sync"] = skill_sync_result
+    return out_toggle
 
 
 def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
@@ -1055,7 +1197,7 @@ def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
                 "entrypoint": str(ep),
             }
         )
-    # Also surface standalone PATH executables (e.g. corral-flex).
+    # Also surface standalone PATH executables (e.g. corral-mytool), excluding reserved built-ins.
     path_plugins: list[dict[str, str]] = []
     seen_path_cmds: set[str] = set()
     for folder in (os.environ.get("PATH") or "").split(os.pathsep):
@@ -1069,7 +1211,7 @@ def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
                 if not cand.name.startswith("corral-"):
                     continue
                 cmd = cand.name.removeprefix("corral-")
-                if not cmd or cmd in seen_path_cmds:
+                if not cmd or cmd in seen_path_cmds or cmd in RESERVED_COMMANDS or not _CMD_RE.match(cmd):
                     continue
                 if _is_executable_safe(cand):
                     seen_path_cmds.add(cmd)
@@ -1101,24 +1243,40 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
         elif not _is_executable_safe(ep):
             issue = f"entrypoint not executable or unsafe mode: {ep}"
         elif spec["runtime"] == "python-venv":
-            venv_py = pdir / ".venv" / "bin" / "python"
-            if (pdir / ".venv").exists():
-                probe = subprocess.run([str(venv_py), "-c", "import sys"], capture_output=True)
-                if probe.returncode != 0:
-                    issue = "broken isolated .venv interpreter"
+            venv_link = pdir / ".venv"
+            if venv_link.exists() or venv_link.is_symlink():
+                if not venv_link.is_symlink():
+                    issue = "legacy relocated .venv; reinstall to repair its entrypoints"
+                else:
+                    try:
+                        probe = subprocess.run(
+                            [str(venv_link / "bin" / "python"), "-c", "import sys"], capture_output=True,
+                        )
+                        if probe.returncode != 0:
+                            issue = "broken isolated .venv interpreter"
+                    except OSError:
+                        issue = "missing isolated .venv interpreter"
         if issue and fix:
             src = spec.get("source") or {}
+            official = src.get("official_name")
             src_path = src.get("path")
-            if src_path and Path(str(src_path)).is_dir():
-                install_plugin(
-                    str(src_path),
-                    editable=src.get("type") == "editable",
-                    dry_run=False,
-                    root=p_root,
-                )
+            if official in OFFICIAL_PLUGINS or (src_path and Path(str(src_path)).is_dir()):
+                upgrade_plugin(name, sync_skills=False, root=p_root)
                 repaired.append(name)
                 issue = None
-        checks.append({"name": name, "ok": issue is None, "issue": issue})
+        skill_sync_info: dict[str, Any] | None = None
+        if spec.get("skills_dir"):
+            if fix and issue is None:
+                if spec.get("enabled", True):
+                    skill_sync_info = sync_plugin_skills(name, spec["skills_dir"], dry_run=False)
+                else:
+                    skill_sync_info = unsync_plugin_skills(name, spec["skills_dir"], dry_run=False)
+            else:
+                skill_sync_info = plugin_skills_status(name, spec["skills_dir"])
+        check_entry: dict[str, Any] = {"name": name, "ok": issue is None, "issue": issue}
+        if skill_sync_info is not None:
+            check_entry["skill_sync"] = skill_sync_info
+        checks.append(check_entry)
 
     index_rebuilt = False
     if fix and not errors:
@@ -1156,6 +1314,286 @@ def _emit(
         print(human)
 
 
+def ensure_default_official_plugins(
+    *,
+    root: Path | str | None = None,
+    sync_skills: bool = True,
+) -> dict[str, Any]:
+    """Seed and enable all bundled official plugins once on first setup.
+
+    Tracks seeded plugin names in ``.defaults-seeded.json`` so plugins that the
+    user later disables or removes are never resurrected automatically.
+    """
+    p_root = plugins_dir(root)
+    p_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    marker_path = p_root / ".defaults-seeded.json"
+    seeded: set[str] = set()
+    if marker_path.is_file():
+        try:
+            raw = _read_json(marker_path)
+            if isinstance(raw, dict) and isinstance(raw.get("seeded"), list):
+                seeded = {str(item) for item in raw["seeded"] if isinstance(item, str) and item}
+        except (OSError, ValueError):
+            seeded = set()
+
+    existing_manifests, _ = _scan_installed_manifests(p_root)
+    installed_now: list[str] = []
+    already_present: list[str] = []
+    skipped_seeded: list[str] = []
+    errors: list[dict[str, str]] = []
+    changed = False
+
+    for name in sorted(OFFICIAL_PLUGINS):
+        if name in seeded:
+            skipped_seeded.append(name)
+            continue
+        if name in existing_manifests:
+            already_present.append(name)
+            seeded.add(name)
+            changed = True
+            continue
+        src = _find_official_source(name)
+        if src is None:
+            errors.append({"name": name, "error": f"Bundled source for official plugin {name!r} not found."})
+            continue
+        try:
+            install_plugin(name, root=p_root, sync_skills=sync_skills)
+            installed_now.append(name)
+            seeded.add(name)
+            changed = True
+        except PluginError as exc:
+            errors.append({"name": name, "error": exc.message})
+
+    if changed or not marker_path.is_file():
+        _atomic_write_json(
+            marker_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "seeded": sorted(seeded),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
+
+    return {
+        "plugins_dir": str(p_root),
+        "installed": installed_now,
+        "already_present": already_present,
+        "skipped_previously_seeded": skipped_seeded,
+        "errors": errors,
+    }
+
+
+def init_plugin(
+    name: str,
+    *,
+    dest_dir: Path | str | None = None,
+    runtime: str = "executable",
+    command: str | None = None,
+    with_skill: bool = False,
+    with_rpc: bool = False,
+) -> dict[str, Any]:
+    """Scaffold a ready-to-install third-party Corral plugin directory."""
+    clean_name = name.strip()
+    if not _NAME_RE.match(clean_name):
+        raise PluginError(
+            "invalid_name",
+            f"Plugin name {name!r} must match {_NAME_RE.pattern}.",
+            EXIT_USAGE,
+        )
+    cmd = (command or clean_name).strip()
+    if not _CMD_RE.match(cmd) or cmd in RESERVED_COMMANDS:
+        raise PluginError(
+            "invalid_command",
+            f"Command {cmd!r} is invalid or reserved by Corral Core.",
+            EXIT_USAGE,
+        )
+    if runtime not in {"executable", "python-venv"}:
+        raise PluginError(
+            "invalid_runtime",
+            f"Unsupported runtime {runtime!r}; choose 'executable' or 'python-venv'.",
+            EXIT_USAGE,
+        )
+
+    target = (
+        Path(dest_dir).expanduser().resolve()
+        if dest_dir
+        else (Path.cwd() / f"corral-plugin-{clean_name}").resolve()
+    )
+    if target.exists() and any(target.iterdir()):
+        raise PluginError(
+            "target_exists",
+            f"Target directory already exists and is not empty: {target}",
+            EXIT_CONFLICT,
+        )
+    target.mkdir(parents=True, exist_ok=True)
+
+    pkg_name = f"corral_{clean_name.replace('-', '_')}"
+    created_files: list[str] = []
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "name": clean_name,
+        "version": "0.1.0",
+        "description": f"Custom Corral plugin for {cmd}.",
+        "core_api": ">=1.0,<2.0",
+        "runtime": runtime,
+        "commands": [cmd],
+        "entrypoint": f"bin/corral-{clean_name}",
+        "describe_file": "describe.json",
+    }
+    if with_skill:
+        manifest["skills_dir"] = "skills"
+    if with_rpc:
+        manifest["rpc_args"] = ["--rpc-stdio"]
+        manifest["remote_namespaces"] = [f"{clean_name}."]
+
+    rpc_stub = (
+        "    if '--rpc-stdio' in argv:\n"
+        "        for raw in sys.stdin:\n"
+        "            line = raw.strip()\n"
+        "            if not line:\n"
+        "                continue\n"
+        "            req = json.loads(line)\n"
+        "            resp = {\n"
+        "                'id': req.get('id'),\n"
+        "                'ok': True,\n"
+        "                'data': {'plugin': os.environ.get('CORRAL_PLUGIN_NAME')},\n"
+        "            }\n"
+        "            print(json.dumps(resp), flush=True)\n"
+        "        return 0\n"
+        if with_rpc
+        else ""
+    )
+
+    if runtime == "executable":
+        ep = target / "bin" / f"corral-{clean_name}"
+        ep.parent.mkdir(parents=True, exist_ok=True)
+        ep.write_text(
+            "#!/usr/bin/env python3\n"
+            f'"""Executable entrypoint for Corral plugin {clean_name!r}."""\n\n'
+            "from __future__ import annotations\n\n"
+            "import json\n"
+            "import os\n"
+            "import sys\n\n\n"
+            "def main(argv: list[str] | None = None) -> int:\n"
+            "    argv = list(sys.argv[1:] if argv is None else argv)\n"
+            f"{rpc_stub}"
+            "    payload = {\n"
+            "        'ok': True,\n"
+            "        'data': {\n"
+            f"            'plugin': {clean_name!r},\n"
+            "            'argv': argv,\n"
+            "            'state_dir': os.environ.get('CORRAL_STATE_DIR', ''),\n"
+            "        },\n"
+            "        'error': None,\n"
+            "        'meta': {'version': 1},\n"
+            "    }\n"
+            "    print(json.dumps(payload, ensure_ascii=False, indent=2))\n"
+            "    return 0\n\n\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        os.chmod(ep, 0o755)
+        created_files.append(f"bin/corral-{clean_name}")
+    else:
+        src_pkg = target / "src" / pkg_name
+        src_pkg.mkdir(parents=True, exist_ok=True)
+        (src_pkg / "__init__.py").write_text('"""Corral plugin package."""\n', encoding="utf-8")
+        (src_pkg / "cli.py").write_text(
+            f'"""CLI entrypoint for Corral plugin {clean_name!r}."""\n\n'
+            "from __future__ import annotations\n\n"
+            "import json\n"
+            "import os\n"
+            "import sys\n\n\n"
+            "def main(argv: list[str] | None = None) -> int:\n"
+            "    argv = list(sys.argv[1:] if argv is None else argv)\n"
+            f"{rpc_stub}"
+            "    payload = {\n"
+            "        'ok': True,\n"
+            "        'data': {\n"
+            f"            'plugin': {clean_name!r},\n"
+            "            'argv': argv,\n"
+            "            'state_dir': os.environ.get('CORRAL_STATE_DIR', ''),\n"
+            "        },\n"
+            "        'error': None,\n"
+            "        'meta': {'version': 1},\n"
+            "    }\n"
+            "    print(json.dumps(payload, ensure_ascii=False, indent=2))\n"
+            "    return 0\n\n\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        (target / "pyproject.toml").write_text(
+            "[build-system]\n"
+            'requires = ["setuptools>=68"]\n'
+            'build-backend = "setuptools.build_meta"\n\n'
+            "[project]\n"
+            f'name = "corral-plugin-{clean_name}"\n'
+            'version = "0.1.0"\n'
+            f'description = "Custom Corral plugin for {cmd}."\n'
+            'requires-python = ">=3.11"\n\n'
+            "[project.scripts]\n"
+            f'"corral-{clean_name}" = "{pkg_name}.cli:main"\n\n'
+            "[tool.setuptools.packages.find]\n"
+            'where = ["src"]\n',
+            encoding="utf-8",
+        )
+        created_files.extend(["pyproject.toml", f"src/{pkg_name}/__init__.py", f"src/{pkg_name}/cli.py"])
+
+    describe_payload = {
+        "commands": [
+            {
+                "name": cmd,
+                "help": f"Run the {clean_name} plugin",
+                "risk": "read",
+                "examples": [f"corral {cmd}"],
+            }
+        ]
+    }
+    (target / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (target / "describe.json").write_text(
+        json.dumps(describe_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    created_files.extend(["plugin.json", "describe.json"])
+
+    if with_skill:
+        skill_path = target / "skills" / f"corral-{clean_name}" / "SKILL.md"
+        skill_path.parent.mkdir(parents=True, exist_ok=True)
+        skill_path.write_text(
+            f"---\nname: corral-{clean_name}\n"
+            f"description: Run the {clean_name} Corral plugin (corral {cmd}).\n---\n\n"
+            f"# corral {cmd}\n\n```bash\ncorral {cmd}\n```\n",
+            encoding="utf-8",
+        )
+        created_files.append(f"skills/corral-{clean_name}/SKILL.md")
+
+    (target / "README.md").write_text(
+        f"# corral-plugin-{clean_name}\n\n"
+        f"## Local Development\n\n"
+        f"```bash\n"
+        f"corral plugin install --editable {target}\n"
+        f"corral {cmd}\n"
+        f"corral describe {cmd}\n"
+        f"```\n",
+        encoding="utf-8",
+    )
+    created_files.append("README.md")
+
+    return {
+        "name": clean_name,
+        "command": cmd,
+        "runtime": runtime,
+        "path": str(target),
+        "files": sorted(created_files),
+        "next_commands": [
+            f"{corral_bin()} plugin install --editable {target}",
+            f"{corral_bin()} {cmd}",
+        ],
+    }
+
+
 def cli_main(argv: list[str]) -> int:
     """Entry point for ``corral plugin …``."""
     parser = _PluginArgParser(prog="corral plugin", description="Manage external Corral plugins.")
@@ -1170,33 +1608,56 @@ def cli_main(argv: list[str]) -> int:
     p_inst.add_argument("--editable", action="store_true", help="Link local source tree in editable mode")
     p_inst.add_argument("--dry-run", action="store_true")
     p_inst.add_argument("--python", dest="python_exe", help="Python interpreter path for isolated venv")
+    p_inst.add_argument("--no-skill-sync", action="store_true", help="Skip syncing plugin skills to agent runtimes")
     p_inst.add_argument("--json", action="store_true", dest="json_mode")
 
     p_upg = sub.add_parser("upgrade", help="Upgrade installed plugin(s)")
     p_upg.add_argument("name", nargs="?")
     p_upg.add_argument("--all", action="store_true", dest="all_plugins")
     p_upg.add_argument("--dry-run", action="store_true")
+    p_upg.add_argument("--no-skill-sync", action="store_true", help="Skip syncing plugin skills to agent runtimes")
     p_upg.add_argument("--json", action="store_true", dest="json_mode")
 
     p_rm = sub.add_parser("remove", help="Uninstall a plugin")
     p_rm.add_argument("name")
     p_rm.add_argument("--purge-state", action="store_true", help="Also remove plugin-owned state databases")
     p_rm.add_argument("--dry-run", action="store_true")
+    p_rm.add_argument("--no-skill-sync", action="store_true", help="Skip removing plugin skills from agent runtimes")
     p_rm.add_argument("--json", action="store_true", dest="json_mode")
 
     p_en = sub.add_parser("enable", help="Enable an installed plugin")
     p_en.add_argument("name")
     p_en.add_argument("--dry-run", action="store_true")
+    p_en.add_argument("--no-skill-sync", action="store_true", help="Skip syncing plugin skills to agent runtimes")
     p_en.add_argument("--json", action="store_true", dest="json_mode")
 
     p_dis = sub.add_parser("disable", help="Disable an installed plugin without removing it")
     p_dis.add_argument("name")
     p_dis.add_argument("--dry-run", action="store_true")
+    p_dis.add_argument("--no-skill-sync", action="store_true", help="Skip removing plugin skills from agent runtimes")
     p_dis.add_argument("--json", action="store_true", dest="json_mode")
 
     p_doc = sub.add_parser("doctor", help="Check plugin manifests, index, and isolated environments")
     p_doc.add_argument("--fix", action="store_true", help="Rebuild index and repair broken venvs/launchers")
     p_doc.add_argument("--json", action="store_true", dest="json_mode")
+
+    p_boot = sub.add_parser("bootstrap", help="Install and enable default official plugins if not yet seeded")
+    p_boot.add_argument("--no-skill-sync", action="store_true", help="Skip syncing plugin skills to agent runtimes")
+    p_boot.add_argument("--json", action="store_true", dest="json_mode")
+
+    p_init = sub.add_parser("init", help="Scaffold a new third-party Corral plugin directory")
+    p_init.add_argument("name", help="Plugin name (lowercase alphanumeric and hyphens)")
+    p_init.add_argument("--dir", dest="dest_dir", help="Target directory (default: ./corral-plugin-<name>)")
+    p_init.add_argument(
+        "--runtime",
+        choices=("executable", "python-venv"),
+        default="executable",
+        help="Plugin runtime mode (default: executable)",
+    )
+    p_init.add_argument("--command", help="Top-level corral subcommand to claim (default: <name>)")
+    p_init.add_argument("--with-skill", action="store_true", help="Include a skills/corral-<name>/SKILL.md template")
+    p_init.add_argument("--with-rpc", action="store_true", help="Include an optional --rpc-stdio JSON-RPC stub")
+    p_init.add_argument("--json", action="store_true", dest="json_mode")
 
     try:
         args = parser.parse_args(argv)
@@ -1244,22 +1705,38 @@ def cli_main(argv: list[str]) -> int:
                 editable=args.editable,
                 dry_run=args.dry_run,
                 python_exe=args.python_exe,
+                sync_skills=not args.no_skill_sync,
             )
             _emit(ok_envelope(data, meta={"dry_run": args.dry_run}), json_mode=json_mode or True)
             return EXIT_OK
 
         if args.subcommand == "upgrade":
-            data = upgrade_plugin(args.name, all_plugins=args.all_plugins, dry_run=args.dry_run)
+            data = upgrade_plugin(
+                args.name,
+                all_plugins=args.all_plugins,
+                dry_run=args.dry_run,
+                sync_skills=not args.no_skill_sync,
+            )
             _emit(ok_envelope(data, meta={"dry_run": args.dry_run}), json_mode=json_mode or True)
             return EXIT_OK
 
         if args.subcommand == "remove":
-            data = remove_plugin(args.name, purge_state=args.purge_state, dry_run=args.dry_run)
+            data = remove_plugin(
+                args.name,
+                purge_state=args.purge_state,
+                dry_run=args.dry_run,
+                sync_skills=not args.no_skill_sync,
+            )
             _emit(ok_envelope(data, meta={"dry_run": args.dry_run}), json_mode=json_mode or True)
             return EXIT_OK
 
         if args.subcommand in {"enable", "disable"}:
-            data = set_plugin_enabled(args.name, enabled=(args.subcommand == "enable"), dry_run=args.dry_run)
+            data = set_plugin_enabled(
+                args.name,
+                enabled=(args.subcommand == "enable"),
+                dry_run=args.dry_run,
+                sync_skills=not args.no_skill_sync,
+            )
             _emit(ok_envelope(data, meta={"dry_run": args.dry_run}), json_mode=json_mode or True)
             return EXIT_OK
 
@@ -1267,6 +1744,23 @@ def cli_main(argv: list[str]) -> int:
             data = doctor_plugins(fix=args.fix)
             _emit(ok_envelope(data), json_mode=json_mode or True)
             return EXIT_OK if data["healthy"] else EXIT_ERROR
+
+        if args.subcommand == "bootstrap":
+            data = ensure_default_official_plugins(sync_skills=not args.no_skill_sync)
+            _emit(ok_envelope(data), json_mode=json_mode or True)
+            return EXIT_OK if not data["errors"] else EXIT_ERROR
+
+        if args.subcommand == "init":
+            data = init_plugin(
+                args.name,
+                dest_dir=args.dest_dir,
+                runtime=args.runtime,
+                command=args.command,
+                with_skill=args.with_skill,
+                with_rpc=args.with_rpc,
+            )
+            _emit(ok_envelope(data), json_mode=json_mode or True)
+            return EXIT_OK
     except PluginError as exc:
         _emit(
             error_envelope(exc.code, exc.message, hint=exc.hint, next_commands=exc.next_commands),
@@ -1278,6 +1772,11 @@ def cli_main(argv: list[str]) -> int:
 
 def internal_cli_main(argv: list[str]) -> int:
     """Entry point for ``corral internal …`` state-contract helpers for polyglot plugins."""
+    if argv[:1] == ["a2a-dispatch"]:
+        from corral.agent_api import dispatch as agent_dispatch
+
+        return int(agent_dispatch(argv[1:]))
+
     parser = _PluginArgParser(prog="corral internal", description="Internal state-contract CLI for Corral plugins.")
     sub = parser.add_subparsers(dest="group")
 

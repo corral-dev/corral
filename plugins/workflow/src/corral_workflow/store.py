@@ -30,7 +30,7 @@ from corral_workflow.errors import (
 
 ENV_WORKFLOW_ROOT = "CORRAL_WORKFLOW_ROOT"
 STORE_FILENAME = "workflows.sqlite3"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS inventory_targets (
@@ -103,11 +103,17 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     script_sha256 TEXT,
     script_source TEXT,
     cwd TEXT,
+    initiator_session_ref TEXT,
     args_json TEXT NOT NULL,
     status TEXT NOT NULL,
     active_phase TEXT,
     max_concurrency INTEGER NOT NULL,
     owner_pid INTEGER,
+    run_epoch INTEGER NOT NULL DEFAULT 1,
+    heartbeat_at REAL,
+    pause_reason TEXT,
+    resume_at REAL,
+    deadline_at REAL,
     cancel_requested_at REAL,
     result_json TEXT,
     error_json TEXT,
@@ -116,6 +122,8 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     finished_at REAL,
     updated_at REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_initiator ON workflow_runs(initiator_session_ref);
 
 CREATE TABLE IF NOT EXISTS workflow_nodes (
     wf_id TEXT NOT NULL,
@@ -323,11 +331,20 @@ class WorkflowStore:
             for col_name, col_type in (
                 ("script_source", "TEXT"),
                 ("cwd", "TEXT"),
+                ("initiator_session_ref", "TEXT"),
                 ("owner_pid", "INTEGER"),
+                ("run_epoch", "INTEGER NOT NULL DEFAULT 1"),
+                ("heartbeat_at", "REAL"),
+                ("pause_reason", "TEXT"),
+                ("resume_at", "REAL"),
+                ("deadline_at", "REAL"),
                 ("cancel_requested_at", "REAL"),
             ):
                 if col_name not in run_cols:
                     conn.execute(f"ALTER TABLE workflow_runs ADD COLUMN {col_name} {col_type}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_workflow_runs_initiator ON workflow_runs(initiator_session_ref)"
+            )
             node_cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_nodes)").fetchall()}
             if "input_hash" not in node_cols:
                 conn.execute("ALTER TABLE workflow_nodes ADD COLUMN input_hash TEXT")
@@ -1092,7 +1109,9 @@ class WorkflowStore:
         script_sha256: str | None,
         script_source: str | None = None,
         cwd: str | None = None,
+        initiator_session_ref: str | None = None,
         owner_pid: int | None = None,
+        deadline_at: float | None = None,
         args: dict[str, Any],
         max_concurrency: int,
         actor: str,
@@ -1102,10 +1121,15 @@ class WorkflowStore:
             conn.execute(
                 """
                 INSERT INTO workflow_runs
-                    (wf_id, name, script_path, script_sha256, script_source, cwd, args_json, status, active_phase,
-                     max_concurrency, owner_pid, cancel_requested_at, result_json, error_json,
+                    (wf_id, name, script_path, script_sha256, script_source, cwd, initiator_session_ref,
+                     args_json, status, active_phase,
+                     max_concurrency, owner_pid, run_epoch, heartbeat_at, pause_reason, resume_at, deadline_at,
+                     cancel_requested_at, result_json, error_json,
                      created_at, started_at, finished_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?)
+                VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, 1, ?, NULL, NULL, ?,
+                    NULL, NULL, NULL, ?, ?, NULL, ?
+                )
                 """,
                 (
                     wf_id,
@@ -1114,9 +1138,12 @@ class WorkflowStore:
                     script_sha256,
                     script_source,
                     cwd,
+                    initiator_session_ref,
                     _json_dumps(args),
                     max_concurrency,
                     owner_pid,
+                    now,
+                    deadline_at,
                     now,
                     now,
                     now,
@@ -1135,6 +1162,8 @@ class WorkflowStore:
         owner_pid: int | None,
         *,
         clear_cancel: bool = False,
+        approve_paused: bool = False,
+        deadline_at: float | None = None,
         script_source: str | None = None,
         script_sha256: str | None = None,
         actor: str | None = None,
@@ -1145,28 +1174,189 @@ class WorkflowStore:
             if row is None:
                 raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
             if clear_cancel:
+                new_epoch = int(_row_get(row, "run_epoch") or 1) + 1
                 conn.execute(
                     """
                     UPDATE workflow_runs
-                    SET status='running', owner_pid=?, cancel_requested_at=NULL, error_json=NULL,
+                    SET status='running', owner_pid=?, run_epoch=?, heartbeat_at=?,
+                        pause_reason=NULL, resume_at=NULL,
+                        deadline_at=COALESCE(?, deadline_at),
+                        cancel_requested_at=NULL, error_json=NULL,
                         finished_at=NULL,
                         script_source=COALESCE(?, script_source),
                         script_sha256=COALESCE(?, script_sha256),
                         updated_at=?
                     WHERE wf_id=?
                     """,
-                    (owner_pid, script_source, script_sha256, now, wf_id),
+                    (owner_pid, new_epoch, now, deadline_at, script_source, script_sha256, now, wf_id),
                 )
-                self._append_event(conn, wf_id, "workflow.status", None, {"status": "running", "resumed": True})
+                if approve_paused:
+                    conn.execute(
+                        """
+                        UPDATE workflow_nodes
+                        SET status='completed', output_json=?, output_committed=1,
+                            finished_at=COALESCE(finished_at, ?), updated_at=?
+                        WHERE wf_id=? AND kind='approval' AND status IN ('paused', 'waiting_input')
+                        """,
+                        (_json_dumps({"approved": True}), now, now, wf_id),
+                    )
+                self._append_event(
+                    conn, wf_id, "workflow.status", None, {"status": "running", "resumed": True, "run_epoch": new_epoch}
+                )
                 if actor is not None:
-                    self._audit(conn, actor=actor, action="workflow.resume", target_id=wf_id)
+                    self._audit(
+                        conn,
+                        actor=actor,
+                        action="workflow.resume",
+                        target_id=wf_id,
+                        detail={"run_epoch": new_epoch},
+                    )
             else:
                 conn.execute(
-                    "UPDATE workflow_runs SET owner_pid=?, updated_at=? WHERE wf_id=?",
-                    (owner_pid, now, wf_id),
+                    "UPDATE workflow_runs SET owner_pid=?, heartbeat_at=?, updated_at=? WHERE wf_id=?",
+                    (owner_pid, now, now, wf_id),
                 )
             updated = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
         return self._row_to_run(updated)
+
+    def touch_heartbeat(self, wf_id: str, *, expected_epoch: int | None = None) -> bool:
+        """Update ``heartbeat_at`` for an active run, fenced by ``expected_epoch``."""
+        if not self.exists():
+            return False
+        now = time.time()
+        with self.connection(write=True) as conn:
+            if expected_epoch is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET heartbeat_at=?, updated_at=?
+                    WHERE wf_id=? AND status='running' AND COALESCE(run_epoch, 1)=?
+                    """,
+                    (now, now, wf_id, expected_epoch),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE workflow_runs SET heartbeat_at=?, updated_at=? WHERE wf_id=? AND status='running'",
+                    (now, now, wf_id),
+                )
+            return int(cur.rowcount or 0) > 0
+
+    def pause_workflow_run(
+        self,
+        wf_id: str,
+        *,
+        reason: str,
+        resume_at: float | None = None,
+        expected_epoch: int | None = None,
+        actor: str,
+    ) -> dict[str, Any]:
+        """Transition a running workflow to zero-process ``paused`` state."""
+        now = time.time()
+        with self.connection(write=True) as conn:
+            row = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+            if row is None:
+                raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
+            cur_epoch = int(_row_get(row, "run_epoch") or 1)
+            if expected_epoch is not None and cur_epoch != expected_epoch:
+                raise WorkflowError(
+                    "stale_run_epoch",
+                    f"Workflow '{wf_id}' epoch {expected_epoch} superseded by epoch {cur_epoch}.",
+                    EXIT_CONFLICT,
+                )
+            conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status='paused', pause_reason=?, resume_at=?, owner_pid=NULL, updated_at=?
+                WHERE wf_id=?
+                """,
+                (reason, resume_at, now, wf_id),
+            )
+            self._append_event(
+                conn,
+                wf_id,
+                "workflow.status",
+                None,
+                {"status": "paused", "pause_reason": reason, "resume_at": resume_at},
+            )
+            self._audit(
+                conn,
+                actor=actor,
+                action="workflow.paused",
+                target_id=wf_id,
+                detail={"reason": reason, "resume_at": resume_at},
+            )
+            updated = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+            counts = self._node_counts(conn, wf_id)
+        wf = self._row_to_run(updated)
+        wf["counts"] = counts
+        return wf
+
+    def reconcile_interrupted_runs(
+        self,
+        wf_id: str | None = None,
+        *,
+        stale_heartbeat_s: float = 180.0,
+    ) -> list[str]:
+        """Lazily mark ``running`` runs whose owner PID is dead as ``interrupted``."""
+        if not self.exists():
+            return []
+        now = time.time()
+        my_pid = os.getpid()
+        interrupted_ids: list[str] = []
+        with self.connection(write=True) as conn:
+            if wf_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM workflow_runs WHERE wf_id = ? AND status = 'running'",
+                    (wf_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM workflow_runs WHERE status = 'running'").fetchall()
+            for row in rows:
+                owner_pid = _row_get(row, "owner_pid")
+                if owner_pid is None or owner_pid == my_pid:
+                    continue
+                if _pid_alive(owner_pid):
+                    continue
+                # Owner PID is dead (reboot, crash, OOM, SIGKILL); reconcile cleanly.
+                hb = _row_get(row, "heartbeat_at")
+                reason = (
+                    "heartbeat_stale_owner_exited"
+                    if (hb is not None and (now - float(hb)) >= stale_heartbeat_s)
+                    else "owner_process_exited"
+                )
+                rid = row["wf_id"]
+                conn.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET status='interrupted', owner_pid=NULL, updated_at=?
+                    WHERE wf_id=? AND status='running'
+                    """,
+                    (now, rid),
+                )
+                conn.execute(
+                    """
+                    UPDATE workflow_nodes
+                    SET status='interrupted', updated_at=?
+                    WHERE wf_id=? AND status='running'
+                    """,
+                    (now, rid),
+                )
+                self._append_event(
+                    conn,
+                    rid,
+                    "workflow.status",
+                    None,
+                    {"status": "interrupted", "reason": reason},
+                )
+                self._audit(
+                    conn,
+                    actor="reconciler",
+                    action="workflow.interrupted",
+                    target_id=rid,
+                    detail={"owner_pid": owner_pid, "reason": reason},
+                )
+                interrupted_ids.append(rid)
+        return interrupted_ids
 
     def get_workflow_script_source(self, wf_id: str) -> str | None:
         if not self.exists():
@@ -1328,12 +1518,20 @@ class WorkflowStore:
         actor: str | None = None,
         allow_from_cancelled: bool = False,
         clear_owner: bool = False,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self.connection(write=True) as conn:
             row = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
             if row is None:
                 raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
+            cur_epoch = int(_row_get(row, "run_epoch") or 1)
+            if expected_epoch is not None and cur_epoch != expected_epoch:
+                raise WorkflowError(
+                    "stale_run_epoch",
+                    f"Workflow '{wf_id}' epoch {expected_epoch} superseded by epoch {cur_epoch}.",
+                    EXIT_CONFLICT,
+                )
             cancel_requested = (
                 row["status"] in ("cancelling", "cancelled")
                 or _row_get(row, "cancel_requested_at") is not None
@@ -1439,15 +1637,24 @@ class WorkflowStore:
         started_at: float | None = None,
         finished_at: float | None = None,
         duration_ms: int | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self.connection(write=True) as conn:
-            if status == "completed":
+            if expected_epoch is not None or status == "completed":
                 run_row = conn.execute(
-                    "SELECT status, cancel_requested_at FROM workflow_runs WHERE wf_id = ?",
+                    "SELECT status, cancel_requested_at, run_epoch FROM workflow_runs WHERE wf_id = ?",
                     (wf_id,),
                 ).fetchone()
-                if run_row is not None and (
+                if run_row is not None and expected_epoch is not None:
+                    cur_epoch = int(_row_get(run_row, "run_epoch") or 1)
+                    if cur_epoch != expected_epoch:
+                        raise WorkflowError(
+                            "stale_run_epoch",
+                            f"Workflow '{wf_id}' epoch {expected_epoch} superseded by epoch {cur_epoch}.",
+                            EXIT_CONFLICT,
+                        )
+                if status == "completed" and run_row is not None and (
                     run_row["status"] in ("cancelling", "cancelled")
                     or _row_get(run_row, "cancel_requested_at") is not None
                 ):
@@ -1606,6 +1813,34 @@ class WorkflowStore:
                 (wf_id, step_key),
             ).fetchone()
         return self._row_to_node(row) if row else None
+
+    def find_resumable_node(
+        self,
+        wf_id: str,
+        step_key: str,
+        input_hash: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Find the latest uncommitted interrupted/waiting agent node with a resumable session."""
+        if not self.exists():
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM workflow_nodes
+                WHERE wf_id = ? AND step_key = ? AND kind = 'agent'
+                  AND output_committed = 0
+                  AND status IN ('interrupted', 'running', 'waiting_input', 'paused')
+                  AND session_ref IS NOT NULL AND session_ref != ''
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (wf_id, step_key),
+            ).fetchone()
+        if row is None:
+            return None
+        node = self._row_to_node(row)
+        if input_hash is not None and node.get("input_hash") and node["input_hash"] != input_hash:
+            return None
+        return node
 
     def clear_checkpoints_from(
         self, wf_id: str, step_key: str, *, actor: str, ignore_missing: bool = False
@@ -2095,11 +2330,17 @@ class WorkflowStore:
             "script_sha256": row["script_sha256"],
             "has_script_snapshot": _row_get(row, "script_source") is not None,
             "cwd": _row_get(row, "cwd"),
+            "initiator_session_ref": _row_get(row, "initiator_session_ref"),
             "args": _json_loads(row["args_json"], {}),
             "status": row["status"],
             "active_phase": row["active_phase"],
             "max_concurrency": row["max_concurrency"],
             "owner_pid": _row_get(row, "owner_pid"),
+            "run_epoch": int(_row_get(row, "run_epoch") or 1),
+            "heartbeat_at": _row_get(row, "heartbeat_at"),
+            "pause_reason": _row_get(row, "pause_reason"),
+            "resume_at": _row_get(row, "resume_at"),
+            "deadline_at": _row_get(row, "deadline_at"),
             "cancel_requested_at": _row_get(row, "cancel_requested_at"),
             "result": _json_loads(row["result_json"], None),
             "error": _json_loads(row["error_json"], None),

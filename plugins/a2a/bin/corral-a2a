@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for the official ``corral-a2a`` plugin.
+
+Delegates ``corral a2a ...`` and ``corral send ...`` to the active Corral Core
+binary via ``corral internal a2a-dispatch`` so upgrades to Corral Core via
+Homebrew, ``uv``, or ``install.sh`` never break this plugin's runtime.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+
+
+def _resolve_corral_bin() -> str:
+    env_bin = os.environ.get("CORRAL_BIN", "").strip()
+    if env_bin:
+        if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+            return env_bin
+        resolved = shutil.which(env_bin)
+        if resolved:
+            return resolved
+    found = shutil.which("corral")
+    if found:
+        return found
+    sys.stderr.write("corral-a2a: could not locate corral binary (set CORRAL_BIN or add corral to PATH).\n")
+    raise SystemExit(127)
+
+
+def main() -> None:
+    corral_bin = _resolve_corral_bin()
+    argv = [corral_bin, "internal", "a2a-dispatch", *sys.argv[1:]]
+    os.execv(corral_bin, argv)
+
+
+if __name__ == "__main__":
+    main()

@@ -859,7 +859,7 @@ class SessionHub:
         self._last_attention: dict[str, str] = {}
         self._attention_hook = None  # 由推送层注入：(session, 旧状态, 新状态)
         self._media = None  # media.PreviewService, created on first image request
-        self._last_live: dict[str, bool] = {}
+        self._last_live: dict[str, tuple[bool, bool]] = {}
         self._last_markers: dict[str, tuple[str, bool]] = {}
         self._last_status: dict[str, str] = {}
         self._last_completion: dict[str, str] = {}
@@ -1289,6 +1289,7 @@ class SessionHub:
             self._follow_key_migrations()
             self._announce_key_migrations()
             sessions = self.store.all_sessions()
+            self._reconcile_terminal_owners(sessions=sessions)
             self._detect_attention_changes(sessions=sessions)
             self._detect_live_changes(sessions=sessions)
             self._detect_status_changes(sessions=sessions)
@@ -1629,6 +1630,7 @@ class SessionHub:
                     str(session.get("last_agent_msg") or "")[:160],
                     self._wire_last_msg_role(session.get("last_msg_role")),
                     bool(session.get("live")),
+                    bool(session.get("keepalive_name")),
                     pinned,
                     resolve_active_marker(session) or "",
                     needs_attention(session),
@@ -1805,7 +1807,7 @@ class SessionHub:
                 continue
             old = f"{runtime}:{ident}"
             if old != session_key(session):
-                aliases.setdefault(old, session_key(session))
+                aliases[old] = session_key(session)
         return aliases
 
     def resolve_session_key(self, key: str) -> str:
@@ -3236,33 +3238,44 @@ class SessionHub:
                 prompt_target,
             )
         except ImportError as exc:
+            observe.event("prompt_navigation_failed", runtime="", stage="import",
+                          reason="prompt_unavailable", detail="navigation_module_missing", client="remote")
             raise ActionError("unavailable", t("remote.err.prompt_unavailable")) from exc
 
         session = self.require_session(key)
-        if str(session.get("source") or "") not in {
+        runtime = str(session.get("source") or "")
+        if runtime not in {
             "claude", "codex", "pi", "opencode", "cursor", "antigravity",
         }:
+            observe.event("prompt_navigation_failed", runtime=runtime, stage="runtime",
+                          reason="prompt_unavailable", detail=f"unsupported_runtime:{runtime or 'unknown'}",
+                          client="remote")
             raise ActionError("unavailable", t("remote.err.prompt_unavailable"))
         name = self._hosted_name(key)
         if not name:
+            observe.event("prompt_navigation_failed", runtime=runtime, stage="session",
+                          reason="prompt_unavailable", detail="session_not_running", client="remote")
             raise ActionError("unavailable", t("remote.err.session_not_running"))
         self.user_prompts(key)  # Fill normalized history, never parse native files here.
         transcript = self._ensure_transcript(session)
         with self._lock:
             if generation <= 0 or generation != transcript.generation:
-                observe.event("prompt_navigation_failed", runtime=str(session.get("source") or ""),
-                              stage="generation", reason="prompt_stale", client="remote")
+                observe.event("prompt_navigation_failed", runtime=runtime,
+                              stage="generation", reason="prompt_stale", detail="generation_mismatch",
+                              client="remote")
                 raise ActionError("stale", t("remote.err.prompt_stale"))
             if transcript.reader.has_earlier():
-                observe.event("prompt_navigation_failed", runtime=str(session.get("source") or ""),
-                              stage="history", reason="prompt_unavailable", client="remote")
+                observe.event("prompt_navigation_failed", runtime=runtime,
+                              stage="history", reason="prompt_unavailable", detail="history_incomplete",
+                              client="remote")
                 raise ActionError("unavailable", t("remote.err.prompt_unavailable"))
             messages = list(transcript.messages)
         target = next((m for m in messages if m.seq == seq and m.role == "user"), None)
         if target is None:
+            observe.event("prompt_navigation_failed", runtime=runtime, stage="target",
+                          reason="prompt_unavailable", detail="seq_not_found", client="remote")
             raise ActionError("not_found", t("remote.err.prompt_unavailable"))
         started = time.monotonic()
-        runtime = str(session.get("source") or "")
         stage = "native" if native else "resolve"
         try:
             from corral.ui.terminal_prompt_navigation import _normalized_texts
@@ -3278,17 +3291,17 @@ class SessionHub:
                 resolved = None
             query = resolved.query if resolved is not None else (target.text or "").strip()
             if not query:
-                raise PromptNavigationError("prompt_unavailable")
+                raise PromptNavigationError("prompt_unavailable", detail="empty_query")
             if native:
                 if self._hosted_name(key) != name or not is_current():
-                    raise PromptNavigationError("prompt_stale")
+                    raise PromptNavigationError("prompt_stale", detail="superseded_before_native")
                 try:
                     from corral.ui.session_hud import summarize_user_messages as _summarize
 
                     _prompts = list(_summarize(list(messages)).message_indices)
                 except Exception:
                     _prompts = None
-                navigate_native(name, str(session.get("source") or ""), query,
+                navigate_native(name, runtime, query,
                                 occurrence=resolved.occurrence if resolved is not None else 0,
                                 total=resolved.total if resolved is not None else 1,
                                 target=resolved,
@@ -3313,24 +3326,51 @@ class SessionHub:
         except PromptNavigationError as exc:
             # Clients show a short row reason from the code (absent vs other).
             code = {"prompt_absent": "absent", "prompt_stale": "stale"}.get(str(exc), "unavailable")
-            observe.event("prompt_navigation_failed", runtime=runtime, stage=stage, reason=str(exc),
-                          client="remote", duration_ms=int((time.monotonic() - started) * 1000))
+            fields = {
+                "runtime": runtime,
+                "stage": stage,
+                "reason": str(exc),
+                "client": "remote",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
+            if exc.detail:
+                fields["detail"] = exc.detail
+            observe.event("prompt_navigation_failed", **fields)
             raise ActionError(code, t(f"remote.err.{exc}")) from exc
+        except Exception as exc:
+            observe.event("prompt_navigation_failed", runtime=runtime, stage=stage,
+                          reason=type(exc).__name__, client="remote",
+                          duration_ms=int((time.monotonic() - started) * 1000))
+            observe.log_exception("remote.terminal_prompt", exc)
+            raise
 
     def terminal_latest(self, key: str, *, is_current=lambda: True) -> dict:
         """Return an existing agent viewport; never launch or submit a message."""
+        from corral import observe
         from corral.ui.terminal_prompt_navigation import PromptNavigationError, return_to_latest
 
         session = self.require_session(key)
+        runtime = str(session.get("source") or "")
         name = self._hosted_name(key)
         if not name:
+            observe.event("terminal_latest_failed", runtime=runtime, client="remote",
+                          reason="prompt_unavailable", detail="session_not_running")
             raise ActionError("unavailable", t("remote.err.session_not_running"))
         try:
-            return_to_latest(name, str(session.get("source") or ""),
+            return_to_latest(name, runtime,
                              is_current=lambda: is_current() and self._hosted_name(key) == name)
         except PromptNavigationError as exc:
             code = "stale" if str(exc) == "prompt_stale" else "unavailable"
+            fields = {"runtime": runtime, "client": "remote", "reason": str(exc)}
+            if exc.detail:
+                fields["detail"] = exc.detail
+            observe.event("terminal_latest_failed", **fields)
             raise ActionError(code, t(f"remote.err.{exc}")) from exc
+        except Exception as exc:
+            observe.event("terminal_latest_failed", runtime=runtime, client="remote",
+                          reason=type(exc).__name__)
+            observe.log_exception("remote.terminal_latest", exc)
+            raise
         with self._lock:
             entry = self._terminals.get(key)
         if entry is not None:
@@ -3834,6 +3874,28 @@ class SessionHub:
             if cause := _blocked_input_cause(snapshot):
                 # Nothing injected yet: a certain, retryable rejection.
                 raise ActionError("unavailable", cause)
+            if str(session.get("source") or "").strip().lower() == "antigravity":
+                from corral import observe
+
+                composer_first_cp = None
+                m_box = _ANTIGRAVITY_BOX_PROMPT_RE.search(_plain_pane_text(snapshot))
+                if m_box:
+                    box_lines = m_box.group(0).splitlines()
+                    if len(box_lines) >= 2:
+                        after_gt = box_lines[1].lstrip()
+                        if after_gt.startswith(">"):
+                            after_gt = after_gt[1:].lstrip()
+                        if after_gt and not after_gt.startswith(("Accept-edits mode:", "Plan mode:")):
+                            composer_first_cp = f"U+{ord(after_gt[0]):04X}"
+                observe.event(
+                    "antigravity_input_diag",
+                    session=key,
+                    text_len=len(delivery_text),
+                    text_first_cp=f"U+{ord(delivery_text[0]):04X}" if delivery_text else None,
+                    composer_first_cp=composer_first_cp,
+                    submit_key=_submit_key_for_session(session),
+                    attention=str(session.get("attention_kind") or "none"),
+                )
             if _opencode_api_steer_applies(session):
                 self._steer_opencode_via_api(key, session, delivery_text)
                 self._emit_provisional_working(key)
@@ -4593,19 +4655,25 @@ class SessionHub:
         copy_title = request.title
         return self._host(plan, request.target_runtime_id, copy_title, session.get("cwd"), osc_report=osc_report)
 
-    def export_session(self, key: str) -> dict:
-        """Write the share transcript JSON envelope to host cache and return its path."""
+    def export_session(self, key: str, *, include_legacy_json: bool = False) -> dict:
+        """Write a JSONL share and optionally serve the pre-path clipboard contract."""
         from corral import agent_api
 
         session = self.require_session(key)
         if is_shell_session(session):
             raise ActionError("usage_error", t("remote.err.export_not_supported"))
         try:
-            path = agent_api.export_share_to_cache(session, self.registry)
+            if not include_legacy_json:
+                return {"path": agent_api.export_share_to_cache(session, self.registry)}
+            payload = agent_api.build_share_payload(session, self.registry)
+            path = agent_api.write_share_output(payload, agent_api.share_cache_path(session))
+            legacy_json = json.dumps(agent_api._ok(payload), ensure_ascii=False, separators=(",", ":"))
         except agent_api.ApiError as exc:
             raise ActionError("unavailable", exc.message) from exc
         except OSError as exc:
             raise ActionError("unavailable", str(exc)) from exc
+        if len(legacy_json.encode("utf-8")) <= 3_500_000:
+            return {"path": path, "json": legacy_json}
         return {"path": path}
 
     # -- 关注状态变化 -----------------------------------------------------
@@ -4624,11 +4692,15 @@ class SessionHub:
         sessions = self.store.all_sessions()
         if not merge:
             self._last_live = {
-                session_key(s): bool(s.get("live")) for s in sessions
+                session_key(s): (bool(s.get("live")), bool(s.get("keepalive_name")))
+                for s in sessions
             }
             return
         for s in sessions:
-            self._last_live.setdefault(session_key(s), bool(s.get("live")))
+            self._last_live.setdefault(
+                session_key(s),
+                (bool(s.get("live")), bool(s.get("keepalive_name"))),
+            )
 
     def _snapshot_status(self, *, merge: bool = False) -> None:
         sessions = self.store.all_sessions()
@@ -4715,12 +4787,18 @@ class SessionHub:
         if not watches:
             # Still advance the baseline so the first open after a flip is clean.
             for session in sessions:
-                self._last_live[session_key(session)] = bool(session.get("live"))
+                self._last_live[session_key(session)] = (
+                    bool(session.get("live")),
+                    bool(session.get("keepalive_name")),
+                )
             return
         layout = self._layout()
         for session in sessions:
             key = session_key(session)
-            current = bool(session.get("live"))
+            current = (
+                bool(session.get("live")),
+                bool(session.get("keepalive_name")),
+            )
             previous = self._last_live.get(key)
             self._last_live[key] = current
             if previous is None or previous == current:
@@ -4738,6 +4816,59 @@ class SessionHub:
                         "summary": summary,
                     },
                 )
+
+    def _reconcile_terminal_owners(self, *, sessions: list[dict] | None = None) -> None:
+        """End stale terminal routes after an in-pane /new or /resume switch.
+
+        When a hosted tmux pane moves from an ended conversation to a new live
+        conversation, any terminal stream still routed under the old canonical
+        key (or a provisional key previously announced as migrated to that old
+        canonical key) must emit ``ended`` so clients do not keep displaying the
+        new conversation's live terminal under the old session row.
+        """
+        if sessions is None:
+            sessions = self.store.all_sessions()
+        pane_owners: dict[str, str] = {}
+        hosted_by_key: dict[str, str] = {}
+        for session in sessions:
+            key = session_key(session)
+            name = str(session.get("keepalive_name") or "")
+            hosted_by_key[key] = name
+            if name and session.get("live"):
+                pane_owners[name] = key
+        if not pane_owners:
+            return
+        migrated_targets: dict[str, set[str]] = {}
+        for old_key, new_key in self._announced_migrations:
+            migrated_targets.setdefault(old_key, set()).add(new_key)
+        stale_keys: list[str] = []
+        stop_streams: list[TerminalStream] = []
+        with self._lock:
+            for term_key, (stream, _viewers) in list(self._terminals.items()):
+                if shell_terminal.is_shell_key(term_key):
+                    continue
+                owner_key = pane_owners.get(stream.name)
+                if not owner_key or term_key == owner_key:
+                    continue
+                announced = migrated_targets.get(term_key)
+                if announced:
+                    # A provisional key already migrated to an earlier canonical
+                    # session now belongs to that old row on clients.
+                    is_stale = any(target != owner_key for target in announced)
+                elif term_key in hosted_by_key:
+                    is_stale = hosted_by_key[term_key] != stream.name
+                else:
+                    is_stale = False
+                if not is_stale:
+                    continue
+                self._terminals.pop(term_key, None)
+                stale_keys.append(term_key)
+                if not any(other is stream for other, _ in self._terminals.values()):
+                    stop_streams.append(stream)
+        for stream in stop_streams:
+            stream.stop()
+        for term_key in stale_keys:
+            self._on_event(f"term:{term_key}", {"type": "ended", "reason": "rebound"})
 
     def _emit_notification(self, payload: dict, kind: str) -> None:
         """Encrypted desktop event, independent of APNs preferences/list windows."""

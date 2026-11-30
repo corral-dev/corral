@@ -1168,10 +1168,10 @@ class AntigravityRuntimeTests(unittest.TestCase):
                 )
             )
             self.assertEqual(
-                handoff.argv[:4],
-                ("agy", "--dangerously-skip-permissions", "--add-dir", str(Path(td) / "brain" / "cid-123")),
+                handoff.argv[:3],
+                ("agy", "--dangerously-skip-permissions", "-i"),
             )
-            self.assertEqual(handoff.argv[4], "-i")
+            self.assertNotIn("--add-dir", handoff.argv)
             self.assertEqual(handoff.cwd, str(project))
 
     def test_antigravity_passthrough_places_auto_approve_only_where_supported(self) -> None:

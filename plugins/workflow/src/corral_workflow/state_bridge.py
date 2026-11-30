@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -90,6 +91,47 @@ def caller_identity() -> dict[str, str | None]:
         f"{runtime}:{ident}" if runtime and ident else "local-user"
     )
     return {"actor": actor, "runtime": runtime, "pane_ident": ident}
+
+
+def caller_session_ref() -> str | None:
+    """Return canonical ``runtime:session_id`` of the calling agent session, if any."""
+    explicit = (os.environ.get("CORRAL_INITIATOR_SESSION_REF") or "").strip()
+    if explicit and ":" in explicit:
+        return explicit
+    ident = caller_identity()
+    if ident["runtime"] and ident["pane_ident"]:
+        return f"{ident['runtime']}:{ident['pane_ident']}"
+    return None
+
+
+def build_handoff_context(
+    session_ref: str,
+    *,
+    timeout: float = 10.0,
+    max_chars: int = 8000,
+) -> str | None:
+    """Build a bounded cross-runtime handoff summary via ``corral context <session_ref>``."""
+    ref = (session_ref or "").strip()
+    if not ref:
+        return None
+    try:
+        proc = subprocess.run(
+            [corral_bin(), "context", ref],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = (proc.stdout or "").strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n… [handoff context truncated]"
+    return text
 
 
 def session_key(session: dict[str, Any]) -> str:
@@ -250,7 +292,12 @@ def fetch_model_aliases() -> list[str]:
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             body = json.loads(response.read(1_000_000).decode("utf-8"))
-    except (OSError, TimeoutError, ValueError, UnicodeError, urllib.error.HTTPError):
+    except urllib.error.HTTPError as exc:
+        try:
+            return []
+        finally:
+            exc.close()
+    except (OSError, TimeoutError, ValueError, UnicodeError):
         return []
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, list):

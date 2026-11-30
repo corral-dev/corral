@@ -518,7 +518,7 @@ class LiveStreamBroker:
         runtime = str(envelope.get("runtime") or "").strip().lower()
         session_id = str(envelope.get("session_id") or "").strip()
         event = envelope.get("event")
-        if runtime not in {"codex", "pi"} or not session_id or not isinstance(event, dict):
+        if runtime != "codex" or not session_id or not isinstance(event, dict):
             return
         self.ingest(runtime, session_id, event)
 
@@ -725,18 +725,16 @@ class LiveStreamBroker:
                 return []
             snapshots: list[dict] = []
             for draft in state.drafts.values():
-                if draft.overflowed or not draft.text.strip():
+                # A new watcher starts from the same revision as existing
+                # watchers. Unflushed text still belongs in the next broadcast.
+                if draft.overflowed or draft.rev == 0 or not draft.sent_text.strip():
                     continue
-                if draft.rev == 0:
-                    draft.rev = 1
-                draft.sent_text = draft.text
-                draft.dirty = False
                 snapshots.append(
                     {
                         "stream_id": draft.stream_id,
                         "rev": draft.rev,
                         "role": "assistant",
-                        "text": draft.text,
+                        "text": draft.sent_text,
                         "after_seq": draft.after_seq,
                         "complete": draft.complete,
                         "timestamp": draft.timestamp,

@@ -612,6 +612,7 @@ class WhitelistTests(unittest.TestCase):
                 protocol.M_SESSIONS_LIST,
                 protocol.M_SESSION_EXPORT,
                 protocol.M_QUOTAS_SNAPSHOT,
+                protocol.M_PLUGIN_LIST,
             }),
         )
         # Ordering-sensitive frames must never join the generic read whitelist.

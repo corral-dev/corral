@@ -31,6 +31,8 @@ and other tools' files. Do not register an unfinished delegation workflow.
 
 ## Paths
 
+> **2026-11-27 Addendum (Per-plugin skills):** While Core `corral skills` continues to use `skill_bundle.py` with the table below for backward compatibility, **optional plugin skills** (`corral-workflow`, future `corral-a2a`) do **not** add runtime directory mappings inside Corral. Per owner ruling (2026-11-27), `corral plugin` lifecycle commands delegate cross-runtime skill installation/removal on enable/disable to external skill sync tooling (`agentsync skill` primary, or `skills` CLI fallback) via [src/corral/skill_sync.py](../../src/corral/skill_sync.py); see [PLUGIN_ARCHITECTURE_DESIGN.md §5.5](PLUGIN_ARCHITECTURE_DESIGN.md#55-aggregated-corral-describe--delegated-per-plugin-agent-skills).
+
 Owner correction (2026-10-20): **Corral's skill installation is unrelated to
 AgentSync.** Corral does not read AgentSync configuration, canonical sources,
 filters or policies, does not call it, and has no AgentSync-specific branch.

@@ -1,6 +1,6 @@
 # Corral Plugin Architecture & Core Decoupling Design
 
-Status: **Approved (2026-11-27); Wave 0 (Core contracts & plugin runtime) and Wave 1 (`corral-workflow` extraction) implemented and verified on `main`. Wave 0 `remote/sessions.py` & `skill_bundle.py` cleanups and Wave 2 (`a2a`/`control`) await completion of concurrent Pi identity work.**
+Status: **Approved (2026-11-27); Wave 0 (Core contracts & plugin runtime), Wave 1 (`corral-workflow` extraction + Wave 1B client management UI & Mac full-window settings), Wave 2 (`corral-a2a` and `corral-subswap` official plugins), default-all-enabled official plugin bootstrap (owner decision 2026-11-28), and third-party developer onboarding (`corral plugin init` + `docs/PLUGIN_DEVELOPMENT_GUIDE.md`) implemented and verified on `main`. Remaining Wave 3 items (`flex` unification, `remote/sessions.py` & `embed.py` modular splits) are tracked as follow-up PRs.**
 
 This document specifies how Corral decouples optional extension capabilities (`workflow`, `a2a`, and optionally single-session `run` delegation, plus existing external tools such as `flex`) into installable plugins while cleaning up core layering inversions.
 
@@ -350,38 +350,42 @@ Supports future client UI surfaces (such as the Mac-first Workflows visual flowc
   - When a paired client calls a method matching a registered `remote_namespaces` prefix (e.g. `workflow.list`, `workflow.graph`, `workflow.watch`), `remote/service.py` spawns `<entrypoint> --rpc-stdio` on demand and proxies JSON-RPC 2.0 frames over stdin/stdout (plus event push notifications back to subscribed clients).
   - **Memory governance:** If no client has active subscriptions or RPC traffic for **120 seconds**, `remote/service.py` sends `SIGTERM` (then `SIGKILL` after 5 s) to the bridge subprocess, keeping baseline daemon RSS unchanged when workflows are idle.
 
-### 5.5 Aggregated `corral describe` & Per-Plugin Agent Skills
+### 5.5 Aggregated `corral describe` & Delegated Per-Plugin Agent Skills
 
 1. **`corral describe`:**
    - `corral describe` returns Core commands plus `"plugins": [{"name", "version", "commands", "description"}]` sourced from `index.json`.
    - `corral describe <cmd>` checks Core `COMMANDS` first, then looks up `index.json` and reads the plugin's `describe.json` (falling back to running `<entrypoint> describe --json` with a 3 s timeout if `describe.json` is missing).
-2. **Per-plugin `skill_bundle.py`:**
-   - Core's bundled `SKILL.md` (`corral`) shrinks to Core capabilities only (search/inspect/share/handoff).
-   - Each plugin ships its own skill folder under `skills/` (e.g. `corral-workflow`, `corral-a2a`), tracked by owner in `~/.config/corral/skills/registrations.json`:
-     - `corral plugin install <name>` installs the plugin's skill(s) into every installed agent runtime using the existing hash-protected ownership rules (never overwriting user-edited copies).
-     - `corral plugin remove <name>` uninstalls unchanged copies belonging to that plugin.
-     - `corral skills status/install/uninstall` operates across Core + all enabled plugins.
+2. **Delegated Per-Plugin Skill Synchronization (Owner Ruling, 2026-11-27):**
+   - Core's bundled `SKILL.md` (`corral`) shrinks to Core capabilities only (search/inspect/share/handoff/peers; plugin capabilities are omitted so disabled or uninstalled plugins never leak into agent context).
+   - Each plugin ships its own independent skill folder under `skills/` (e.g. `plugins/workflow/skills/corral-workflow/SKILL.md`), isolated from Core so enabling or disabling a plugin dynamically toggles agent awareness.
+   - **External runtime-directory delegation (no runtime path table in Corral):** Corral does **not** maintain its own runtime skill-directory mapping or canonical/policy logic for plugins. Instead, `corral plugin install|upgrade|enable|disable|remove|doctor` delegates skill installation, removal, and status checks through a thin adapter (`src/corral/skill_sync.py`) under owner namespace `corral-plugin:<name>`:
+     1. **Primary backend (`agentsync skill`):** Invokes `agentsync skill <install|remove|status> --owner corral-plugin:<name> --json`, which reuses AgentSync's runtime discovery (26+ coding tools including Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity), canonical/filtered skill-root awareness, SHA-256 ownership tracking (`managed-skills.json`), and conflict safety.
+     2. **Fallback backend (`skills` CLI / opt-in `npx-skills`):** When `agentsync` is absent, uses an installed `skills` binary (`skills add <dir> --global --yes` / `skills remove <name> --global --yes`); explicit `CORRAL_SKILL_SYNC_BACKEND=npx-skills` opts into `npx --yes skills`.
+     3. **Graceful no-backend skip:** When neither tool is installed, lifecycle operations succeed and return `skill_sync.status = "skipped"` with an install hint instead of failing or maintaining duplicated path code.
+   - **Mid-session guard (`bootstrap.py`):** Because already-running agent sessions keep cached system/skill listings from startup until restarted, invoking a disabled plugin's command returns structured error `plugin_disabled` (exit `5`) with next command `corral plugin enable <name>` (distinct from `plugin_not_installed`).
 
 ---
 
 ## 6. Plugin Lifecycle Management (`corral plugin …`)
 
-All lifecycle commands follow `agent-friendly-cli` (`--json`, `--format tsv`, `--dry-run`, structured errors with `next_commands`):
+All lifecycle commands follow `agent-friendly-cli` (`--json`, `--format tsv`, `--dry-run`, structured errors with `next_commands`) and accept `--no-skill-sync` where applicable to skip external skill sync; mutating results report `"skill_sync"` status when active:
 
 | Command | Behavior |
 |---|---|
 | `corral plugin list [--json \| --format tsv]` | Lists installed plugins (`name`, `version`, `enabled`, `commands`, `runtime`, `status`) plus discovered `PATH` `corral-*` executables. |
-| `corral plugin install <spec> [--version V] [--editable PATH] [--dry-run]` | Installs an official plugin by short name (`workflow`, `a2a`), GitHub Release URL/repo, or local checkout (`--editable` for development). Validates `core_api`, provisions isolated `.venv` (if `python-venv`), verifies SHA256, atomically activates, rebuilds `index.json`, and registers plugin skills. |
-| `corral plugin upgrade [<name> \| --all]` | Upgrades plugin(s) in staging directories and swaps atomically; rolls back on verification failure. |
-| `corral plugin remove <name> [--purge-state]` | Unregisters plugin skills, removes `~/.config/corral/plugins/<name>`, rebuilds `index.json`. Keeps user databases (`workflows.sqlite3`, `runs.sqlite3`) unless `--purge-state` is explicitly passed. |
-| `corral plugin enable / disable <name>` | Toggles `enabled` in `plugin.json`, rebuilds `index.json`, and syncs skills without deleting binaries/venvs. |
-| `corral plugin doctor [--fix]` | Checks manifest validity, `core_api` compatibility, entrypoint executability, `.venv` Python interpreter health (detects broken symlinks after OS/Homebrew Python upgrades and can recreate `.venv` with `--fix`), index consistency, and skill manifest integrity. |
+| `corral plugin install <spec> [--editable] [--dry-run] [--no-skill-sync]` | Installs an official plugin by short name (`workflow`, `a2a`, `subswap`) from sources shipped with Core, or an explicit local directory (`--editable` for development). An official name never resolves to a same-named directory in the working directory. Validates `core_api`, provisions an isolated environment if needed, verifies the entry point, atomically activates, rebuilds `index.json`, and delegates plugin skill sync. |
+| `corral plugin upgrade [<name> \| --all] [--no-skill-sync]` | Upgrades plugin(s) in staging directories and swaps atomically; preserves existing `enabled` state and re-syncs or unsyncs skills accordingly; rolls back on verification failure. |
+| `corral plugin remove <name> [--purge-state] [--no-skill-sync]` | Unsyncs unchanged owned plugin skills via external backend, removes `~/.config/corral/plugins/<name>`, and rebuilds `index.json`. Keeps user databases (`workflows.sqlite3`, `runs.sqlite3`) unless `--purge-state` is explicitly passed. |
+| `corral plugin enable / disable <name> [--no-skill-sync]` | Toggles `enabled` in `plugin.json`, rebuilds `index.json`, and delegates skill install (`enable`) or unchanged-owned removal (`disable`) without deleting plugin binaries or venvs. |
+| `corral plugin doctor [--fix]` | Checks manifest validity, `core_api` compatibility, entrypoint executability, `.venv` Python interpreter health (detects broken symlinks after OS/Homebrew Python upgrades and can recreate `.venv` with `--fix`), index consistency, and delegated skill-sync status (`--fix` reconciles enabled/disabled skill states). |
 
 ### 6.1 Python Plugin Environment Provisioning
 
+Stock CLI artifacts carry the official plugin sources so terminal and paired-client installs do not depend on a developer checkout. Provisioning builds from a temporary copy because Python build backends write metadata into the build source; the shipped bundle must remain read-only. Bundled A2A preserves existing `corral send` and `corral a2a` invocations without writing plugin state on startup; an explicitly disabled installation still disables those commands.
+
 For `runtime: "python-venv"` plugins:
 1. Prefer `uv venv` + `uv pip install` when `uv` is on `PATH` (fast, deterministic); fall back to `python3 -m venv` + `pip`.
-2. Pin `sesskit` and `agent-session-control` inside the plugin's own wheel metadata / release bundle so installing a plugin never mutates Core's environment.
+2. Install Workflow's pinned SessKit and AgentSessionControl artifacts into its own environment. Keep Python environments at their final absolute paths during provisioning and activation: their console scripts embed the interpreter path. Switch the plugin directory only after staging succeeds, and retire its old environment separately.
 3. Because `brew upgrade` may bump Homebrew's Python minor version (breaking venv symlinks if the venv pointed into Cellar), `corral plugin install` resolves a stable Python interpreter path (`/opt/homebrew/opt/python@3.x/bin/python3` or `uv`-managed Python when available) and `corral plugin doctor --fix` repairs broken venvs in one command without losing plugin config or state.
 
 ---
@@ -477,7 +481,7 @@ Clients (native Mac, iPhone/iPad, and TUI) must let users inspect, enable/disabl
 2. **Offline-first frame 0 (Stale-While-Revalidate):** Mac and iPhone hydrate the last known plugin snapshot synchronously from per-host local cache (`HostPluginCache` under `~/.config/corral-mac/` on macOS, Application Support on iOS) on frame 0—never blocking launch or tab switching with full-screen spinners.
 3. **Calm, self-healing state rules:** Never render transient background labels (`Syncing…`, `Saved`, momentary reconnect warnings) or redundant subtitles restating self-evident titles. Surface errors only when an operation fails or host connection cannot recover, always paired with a manual `Retry` action.
 4. **Native platform surfaces only:**
-   - **macOS (`CorralMac`):** 4th native `Settings`-scene toolbar tab (`TabView` + grouped `Form`, conforming to `~/Codes/_standards/workspace-docs/swift-docs/macos-settings-visual-spec.md`).
+   - **macOS (`CorralMac`):** Full-window in-app `NavigationSplitView` settings canvas inside the main window (owner decision 2026-11-27: left category sidebar with Back / `Esc` return + scrollable grouped `Form` detail column, keeping live session panes mounted underneath; product-level exception for Corral Mac outside the fleet 480 pt `Settings`-scene rule).
    - **iPhone / iPad:** Native grouped `Form` pushed via `NavigationLink` inside `HostSettingsView` (portrait-only on iPhone; adaptive on iPad / iPhone Duo).
    - **TUI:** Lightweight `PluginsModal` over the single-screen workspace (preserving the sidebar + split-pane architecture; no second top-level screen).
 
@@ -577,21 +581,18 @@ Modeled directly on `Shared/UI/Quotas/HostQuotaFeed.swift` and `Shared/Core/Netw
      - Optimistic `setEnabled(_:enabled:)` updates local UI immediately and rolls back with inline error only if the RPC fails.
      - Tracks active `op_id` per plugin so concurrent installs/upgrades stay isolated per row.
 
-### 11.4 Native macOS Settings Tab (`apple/macOS/Settings/MacSettingsView.swift`)
+### 11.4 Native macOS Full-Window In-App Settings (`apple/macOS/Settings/`)
 
-Follows `macos-settings-visual-spec.md` strictly:
+Matches `apple/docs/design/MACOS_CLIENT_DESIGN.md#full-window-in-app-settings-owner-decision-2026-11-27` (Corral Mac product exception):
 
-- **Tab entry:** Add `case plugins` to `MacSettingsView.Pane` (`@AppStorage("corral.mac.settingsPane")`):
-  `Tab("settings.plugins", systemImage: "puzzlepiece.extension", value: Pane.plugins)`.
-- **Window geometry:** Shares fixed width `480 pt` and `.fixedSize(horizontal: false, vertical: true)` with sibling tabs; outer `Form` uses `.formStyle(.grouped)` and `.toggleStyle(.switch)` with no outer scrollbar (if installed + catalog rows exceed max height, only the plugin collection scrolls cleanly).
-- **Multi-host selector:** Shown at top of the pane **only when `appModel.hosts.count > 1`** (omitted for single-host setups to avoid dead interaction cost); defaults to the currently connected host.
-- **Installed section:** Equal-height `LabeledContent` rows:
-  - Leading: plugin title (`Text`) + secondary version (`caption`), plus an inline `exclamationmark.triangle.fill` badge and `Repair` action **only** when `status != "ready"`. Supplementary description sits in `.help(...)`, never a multi-line wall of text.
-  - Trailing: native `.switch` `Toggle` + compact `Menu` (`ellipsis.circle`) with `Upgrade` (shown only when `update_available != nil`), `Commands` (inspects command aliases), and destructive `Remove…` (native confirmation dialog with an explicit unchecked opt-in `Toggle` for *"Also delete plugin data"* / `purge_state`).
-- **Available section** (hidden when all catalog plugins are already installed):
-  - Leading: plugin title + concise 1-line summary.
-  - Trailing: native `Install` button (switches inline to a small `ProgressView()` while `operation?.isRunning == true`, never disabling unrelated rows or tabs).
-- **Empty / unsupported / error states:** Older host without `plugin_management` shows a single-line hint to update `corral` on that machine; unrecovered failure shows error text + manual `Retry` button. Zero orphan empty-label button rows.
+- **Full-window navigation:** `⌘,`, toolbar Settings button, and `Machine Settings…` switch `MacRootView`'s single `NavigationSplitView` into settings mode (`MacSettingsSidebar` for `General`, `Notifications`, `Machines`, `Plugins` + `MacSettingsDetail` centered grouped `Form` up to `680 pt` scaled, keeping live session panes mounted underneath in the detail `ZStack` without tearing down terminals/chats). A `.navigation` toolbar **Back** (`Esc`) button and auto-collapsing sidebar (`< 720 pt`) keep navigation intact at both wide and narrow window widths (`MacSettingsView` wraps standalone fallback when zero hosts are paired).
+- **Multi-host selector:** Shown at top of `MacPluginsSettings` **only when `appModel.hosts.count > 1`** (omitted for single-host setups); defaults to the currently connected host.
+- **Installed section:** Native grouped `Form` rows (`.toggleStyle(.switch)`):
+  - Leading: plugin name + version caption + 1-line description + command badges + active skill-sync backend badge, plus inline `exclamationmark.triangle.fill` badge and `Repair` action **only** when `status != "ready"`.
+  - Trailing: native `.switch` `Toggle` + `Menu` (`ellipsis.circle`) with `Upgrade` (when `update_available != nil`) and destructive `Remove…` (native confirmation with explicit unchecked opt-in `Toggle` for `purge_state`).
+- **Available section** (hidden when all catalog plugins are already installed): plugin title + concise description + command badges + native `Install` button (switches inline to `ProgressView()` while `operation?.isRunning == true`).
+- **Standalone `PATH` extensions section** (omitted when empty): read-only rows for discovered user `corral-*` binaries on host `PATH`, excluding `RESERVED_COMMANDS` (such as internal `corral-tcc`) and invalid command names (`resolve_path_plugin()` parity).
+- **Empty / unsupported / error states:** Older host without `plugin_management` shows a clear `ContentUnavailableView` hint to update `corral`; unrecovered failure shows error text + manual `Retry`. Zero orphan empty-label button rows.
 
 ### 11.5 Native iOS / iPad Page (`apple/iOS/Views/Hosts/`)
 

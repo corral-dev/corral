@@ -252,8 +252,13 @@ def _print_on_status(state: remote_config.RemoteState, pid: int | None) -> None:
 
 
 def _run_daemon_foreground(state: remote_config.RemoteState) -> int:
-    from corral import observe
+    from corral import observe, plugins
     from corral.remote.daemon import RemoteDaemon
+
+    try:
+        plugins.ensure_default_official_plugins(sync_skills=True)
+    except Exception:
+        pass
 
     observe.install_stack_dumps()  # 活进程诊断：kill -USR1 <pid> 取全线程栈到 stacks.log。
 

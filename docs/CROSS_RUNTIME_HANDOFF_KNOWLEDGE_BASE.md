@@ -109,7 +109,7 @@ LaunchPlan 只包含 `argv` 参数数组和可选 `cwd`，让计划能被测试�
 - `cwd=None` 表示不改变当前目录；直启透传固定使用此语义。
 - 真正执行前才检查可执行文件是否已安装、切换可用工作目录并替换当前进程。
 - 计划生成与执行解耦，支持高级操作、空白新建、直启和只读计划查询复用同一模型。
-- **跨助手接力的进程工作目录 ≠ 历史文件目录。** `LaunchPlan.cwd` 只取源会话记录的项目目录（`handoff.original_cwd`，经 `usable_cwd`）；Claude / Codex / Cursor / Kimi 另在 argv 里加 `--add-dir <源历史文件所在目录>`，只为让目标助手有权只读打开落在项目外的历史（如 `~/.claude/projects/…`、`~/.codex/sessions/…/日期/`、`~/.cursor/chats/…`）。OpenCode / Pi 没有等价参数，靠工作目录外的路径权限或提示词指引去读。排查「接力后默认工作目录像是会话文件目录」时：先分清进程 cwd 与 `--add-dir`；后者本就是历史父目录，不是项目根。仅当源扫描里的 `cwd` 为空或目录已删时，进程 cwd 才会降级为 `None`（继承当前环境），仍不得把历史父目录塞进 `LaunchPlan.cwd`。
+- **跨助手接力的进程工作目录 ≠ 历史文件目录。** `LaunchPlan.cwd` 只取源会话记录的项目目录（`handoff.original_cwd`，经 `usable_cwd`）；Claude / Codex / Cursor / Kimi 另在 argv 里加 `--add-dir <源历史文件所在目录>`，只为让目标助手有权只读打开落在项目外的历史（如 `~/.claude/projects/…`、`~/.codex/sessions/…/日期/`、`~/.cursor/chats/…`）。OpenCode / Pi 没有等价参数，靠工作目录外的路径权限或提示词指引去读。**Antigravity（`agy`）禁止传 `--add-dir <历史目录>`**（2026-11-29 机主纠正）：`agy --add-dir` 会把该目录加入多根工作区（`Active Workspaces` / `workspace_uris`），且 `agy` 按字典序持久化 `workspace_uris`，导致隐藏点目录（`~/.pi/…`、`~/.gemini/…`、`~/.claude/…` 等）排在正常项目目录之前，使新会话的工作目录变成源历史文件所在文件夹；而 `agy --dangerously-skip-permissions` 本身即可按绝对路径读取工作区外的源历史与接力包，无需 `--add-dir`。排查「接力后默认工作目录像是会话文件目录」时：先分清进程 cwd 与 `--add-dir`；后者本就是历史父目录，不是项目根。仅当源扫描里的 `cwd` 为空或目录已删时，进程 cwd 才会降级为 `None`（继承当前环境），仍不得把历史父目录塞进 `LaunchPlan.cwd`。
 
 ### 3.4 运行时适配器
 
@@ -179,7 +179,7 @@ For the shared history-import authority boundary, see [Terminal evidence and err
 5. **角色写成“你”**：会让目标模型误认说话者，必须使用“用户”“助手”。
 6. **把 `status_tag` / `status_note` 放进提示词**：完成态会诱导目标助手不继续工作，禁止恢复该字段。
 7. **信任失效 cwd**：历史目录可能已删除；使用 `usable_cwd`，并接受 `cwd=None`。
-7a. **把 `--add-dir` 当成默认工作目录**：Claude / Codex / Cursor / Kimi 接力会把源历史父目录挂进工作区以便读历史；进程真正的默认工作目录仍是源会话的项目 `cwd`。禁止为「看起来更干净」去掉 `--add-dir`，也禁止把历史父目录写进 `LaunchPlan.cwd`。
+7a. **把 `--add-dir` 当成默认工作目录，或给 Antigravity 挂 `--add-dir <历史目录>`**：Claude / Codex / Cursor / Kimi 接力会把源历史父目录挂进工作区以便读历史，进程真正的默认工作目录仍是源会话的项目 `cwd`（禁止为「看起来更干净」去掉它们的 `--add-dir`，也禁止把历史父目录写进 `LaunchPlan.cwd`）。Antigravity（`agy`）相反：`--add-dir` 会把目录写进 `Active Workspaces` 并按字典序排在 `workspace_uris` 首位，因此 Antigravity 接力不得传 `--add-dir`。
 8. **自动批准参数散落硬编码**：会导致直启、恢复和新建行为漂移。除已验证的子命令例外外，只读适配器的 `auto_approve_args`。
 9. **给 OpenCode 裸启动塞入仅 `run` 支持的批准参数**：会直接启动失败；该能力差异必须保留。
 10. **将 Kimi 跨助手接力误认为交互新会话**：其预置提示词路径是执行后退出的模式；接力完成后需另行原生继续，不能在文档或调用方承诺持续交互。

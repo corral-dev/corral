@@ -364,6 +364,8 @@ Candidate replay budget: 2 MiB or 2,000 events per active session, whichever com
 
 Prioritize the visible conversation, pending-operation reconciliation, and current list window. Delay other subscriptions. Leaving a page cancels its history requests and advances its subscription epoch, so late responses cannot replace the new page.
 
+Apple clients also [warm the conversation tail from unread list updates](../../../apple/docs/PERFORMANCE_KNOWLEDGE_BASE.md#list-to-conversation-freshness) through the existing read-only `session.messages` RPC. This does not register a watch or change the host wire contract. Opening the conversation still uses `session.watch` to reconcile and stream.
+
 ### 7.6 Command acceptance and outcome reconciliation
 
 Proposed command envelope: unique command ID, canonical target, operation type, immutable payload digest, payload/attachment references, and a host-run-bound execution lease. Device identity comes from the authenticated channel. A request-response correlation ID is separate and may change during a status query.
@@ -600,7 +602,7 @@ The same host preparation serves iPhone and Mac; the TUI's direct terminal resum
 
 ## 12. Chat Streaming (Option A, Progressive Hybrid, 2026-11-25)
 
-Owner decision (2026-11-25): adopt Option A — true token/chunk streaming in chat mode for runtimes with an inspectable live event stream (**Codex**, **Pi**, **OpenCode**) while automatically falling back to persisted-history incremental following for **Claude Code**, **Cursor**, and **Antigravity** (and for legacy panes or stopped external servers), without replacing tmux hosting or switching chat ↔ terminal mode.
+Owner decision (2026-11-25): adopt Option A — true token/chunk streaming in chat mode for runtimes with an inspectable live event stream (**Codex**, **OpenCode**) while automatically falling back to persisted-history incremental following for **Claude Code**, **Cursor**, **Pi**, and **Antigravity** (and for legacy panes or stopped external servers), without replacing tmux hosting or switching chat ↔ terminal mode.
 
 ### 12.1 Capability & Wire Contract
 
@@ -616,15 +618,16 @@ Owner decision (2026-11-25): adopt Option A — true token/chunk streaming in ch
 
 - **Sources** (`remote/live_stream.py` + `sesskit.stream_native.NativeEventNormalizer`):
   - **Codex**: non-blocking tap inside `codex_proxy.py` pushing `app-server` JSON-RPC notifications (`item/agentMessage/delta`, `item/started`, `item/completed`, `turn/started`, `turn/completed`, `error`) to the host daemon's user-private (`0700`/`0600`) local Unix domain socket (`live-stream.sock`).
-  - **Pi**: fail-open `net` tap inside `pi_extension/corral-session-identity.ts` (`v1.3.0`) pushing `turn_start`, `message_start`, `message_update` (`text_delta`), `message_end`, `agent_end` to the same socket when the daemon is listening.
+  - **Pi**: follow persisted history using the shared reader. The Pi identity extension only associates sessions; it must not forward live chat events. The host ignores legacy Pi socket frames.
   - **OpenCode**: lazy read-only direct HTTP SSE observer (`$XDG_STATE_HOME/opencode/service.json` -> `GET /api/event`, per [OpenCode live SSE streaming](~/.config/agentsync/docs/AGENT_CONFIGURATION_GUIDE.md#delegation-supervisor-facts-verified-2026-09-30-opencode-2020-codex-01592)) started only when ≥1 live OpenCode conversation has active watchers; disconnects cleanly when unwatched and never starts `opencode service` when stopped.
 - **Coalescing & degradation**: first chunk of each `stream_id` emits immediately; subsequent chunks coalesce at ~65 ms (~15 Hz). Drafts exceeding 256 KiB trigger `op: "clear"` and degrade automatically to persisted history for that item.
 - **Daemon-only socket & lazy flush lifecycle**: `SessionHub` binds `live-stream.sock` only when `enable_live_stream_socket=True` (daemon mode). `LiveStreamBroker` spawns `corral-live-flush` lazily on first stream activity rather than inside `SessionHub.start()`, keeping idle startup at the exact four core hub loops, and `SessionHub` guards `_live_stream` / `_conversation_wake` via `getattr` for bare `SessionHub.__new__` test fixtures.
+- **Mid-turn subscriptions**: snapshots use the last published text and revision. A snapshot never consumes an unbroadcast chunk; the next delta must apply to the same baseline for old and new watchers.
 - **Atomic handoff**: item completion or turn end wakes an immediate host `RichReader.poll()`. When durable `RichMessage(seq > 0)` arrives in `SessionHub._publish_new_messages` superseding a draft, both host reconciliation and client `ConversationStore` drop the ephemeral draft in lockstep with adding the official message. If an idle completed draft waits >5 s (or an open draft goes silent >45 s), the broker evicts and emits `op: "clear"`.
 
 ### 12.3 Verification & Limits (2026-11-25)
 
 - **Delivered builds**: CLI commit `a3b63e5` (`ruff check src tests` clean; `scripts/ci-test.py` 3542/3542 tests with 3 pre-existing environment skips and 1 isolated retry pass on `test_concurrent_recoveries_resume_once_and_share_new_binding`; live daemon restarted on `pid 62491`, Pi extension upgraded to `1.3.0`, `~/.cache/corral/live-stream.sock` `0600` verified with a live Unix socket probe) and Apple commit `5b3ab87` (`swift test` 559/559, 710 localizations, `test_mac_chat_stream.py`; `CorralMac` Developer ID Release installed at `/Applications/Corral.app` with `client_diag` ready + window capture verified; iOS generic Release `1.0.226 (247)` uploaded to AppShelf `release_id 604` while `iPhone Max` was offline). TUI has no client chat-bubble renderer and passed all TUI shards in `scripts/ci-test.py`.
-- **Remaining limits**: physical live-turn streaming visual capture inside Mac/iPhone chat UI against an active Codex/Pi/OpenCode turn remains pending (pipeline covered end-to-end by unit, Pi extension harness, and Unix socket tests).
+- **Remaining limits**: physical live-turn streaming visual capture inside Mac/iPhone chat UI against active Codex/OpenCode turns remains pending. The delivery evidence above predates the Pi identity-only boundary.
 
 <!-- 该文档整理/压缩于 2026-10-20 -->

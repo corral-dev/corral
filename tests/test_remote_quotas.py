@@ -210,3 +210,144 @@ class QuotaHubAndServiceTests(unittest.TestCase):
             self.assertEqual(calls, count_after_unwatch)
         finally:
             hub.stop()
+
+    def test_watch_returns_fast_snapshot_immediately_and_pushes_background_refresh(self) -> None:
+        pushed: list[dict] = []
+        pushed_evt = threading.Event()
+        refresh_gate = threading.Event()
+        calls: list[bool] = []
+
+        def fetcher(refresh: bool) -> dict:
+            calls.append(refresh)
+            if refresh:
+                refresh_gate.wait(timeout=2.0)
+                return {"available": True, "snapshot": _sample_snapshot(77), "fetched_at": time.time()}
+            return {"available": True, "snapshot": _sample_snapshot(20), "fetched_at": time.time()}
+
+        hub = QuotaHub(poll_interval=60.0, fast_ttl=0.0, refresh_cooldown=0.0, fetcher=fetcher)
+        service = RemoteService(_MinimalHub(), quotas=hub)  # type: ignore[arg-type]
+        try:
+            def on_emit(msg: dict) -> None:
+                if msg.get("t") == "evt" and msg.get("c") == protocol.CH_QUOTAS:
+                    pushed.append(msg["d"])
+                    pushed_evt.set()
+
+            conn = Connection("pk-swr", on_emit)
+            conn.paired = True
+            conn.access = "readonly"
+
+            with (
+                mock.patch.object(service, "is_known_device", return_value=True),
+                mock.patch.object(service, "device_access", return_value="readonly"),
+            ):
+                # Phase 1: returns fast local snapshot immediately (never pending=True, never blocks on refresh).
+                t0 = time.monotonic()
+                reply = _send_and_collect(service, conn, protocol.M_QUOTAS_WATCH, {})
+                elapsed = time.monotonic() - t0
+                self.assertTrue(reply["ok"], reply)
+                self.assertLess(elapsed, 0.5)
+                self.assertNotIn("pending", reply["d"])
+                self.assertEqual(reply["d"]["snapshot"]["accounts"][0]["quotas"][0]["used"], 20)
+
+                # Phase 2: release background refresh and verify push arrives on CH_QUOTAS.
+                refresh_gate.set()
+                self.assertTrue(pushed_evt.wait(timeout=2.0))
+                self.assertEqual(pushed[-1]["snapshot"]["accounts"][0]["quotas"][0]["used"], 77)
+                self.assertEqual(calls, [False, True])
+        finally:
+            refresh_gate.set()
+            service.stop()
+
+    def test_manual_refresh_snapshot_runs_off_receive_thread(self) -> None:
+        gate = threading.Event()
+        replied = threading.Event()
+        replies: list[dict] = []
+
+        def fetcher(refresh: bool) -> dict:
+            if refresh:
+                gate.wait(timeout=2.0)
+            return {"available": True, "snapshot": _sample_snapshot(61), "fetched_at": time.time()}
+
+        hub = QuotaHub(poll_interval=60.0, fetcher=fetcher)
+        service = RemoteService(_MinimalHub(), quotas=hub)  # type: ignore[arg-type]
+        try:
+            conn = Connection("pk-async-refresh", lambda _msg: None)
+            conn.paired = True
+            conn.access = "readonly"
+
+            with (
+                mock.patch.object(service, "is_known_device", return_value=True),
+                mock.patch.object(service, "device_access", return_value="readonly"),
+            ):
+                def on_reply(msg: dict) -> None:
+                    replies.append(msg)
+                    replied.set()
+
+                t0 = time.monotonic()
+                service.handle(
+                    conn,
+                    {"t": "req", "id": 9, "m": protocol.M_QUOTAS_SNAPSHOT, "p": {"refresh": True}},
+                    reply=on_reply,
+                )
+                # handle() returns immediately without blocking the receive loop.
+                self.assertLess(time.monotonic() - t0, 0.3)
+                self.assertFalse(replied.is_set())
+
+                gate.set()
+                self.assertTrue(replied.wait(timeout=2.0))
+                self.assertTrue(replies[0]["ok"], replies[0])
+                self.assertEqual(replies[0]["d"]["snapshot"]["accounts"][0]["quotas"][0]["used"], 61)
+        finally:
+            gate.set()
+            service.stop()
+
+    def test_subswap_plugin_gates_quotas_capability_and_rpc(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from corral import plugins
+
+        subswap_src = Path(__file__).resolve().parents[1] / "plugins" / "subswap"
+        self.assertTrue((subswap_src / "plugin.json").is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp) / "xdg"
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+                service = RemoteService(_MinimalHub())  # type: ignore[arg-type]
+                events: list[dict] = []
+                conn = Connection("pk-subswap-gate", events.append)
+                conn.paired = True
+                conn.access = "full"
+                service._connections.add(conn)
+                try:
+                    with (
+                        mock.patch.object(service, "is_known_device", return_value=True),
+                        mock.patch.object(service, "device_access", return_value="full"),
+                    ):
+                        # Uninstalled: quotas capability is False and RPC returns plugin_disabled.
+                        self.assertFalse(service._subswap_plugin_enabled())
+                        res = _send_and_collect(service, conn, protocol.M_QUOTAS_SNAPSHOT, {})
+                        self.assertTrue(res["ok"])
+                        self.assertFalse(res["d"]["available"])
+                        self.assertEqual(res["d"]["reason"], "plugin_disabled")
+
+                        # Install official subswap plugin -> quotas capability becomes True.
+                        plugins.install_plugin(str(subswap_src), editable=True, sync_skills=False)
+                        self.assertTrue(service._subswap_plugin_enabled())
+                        self.assertIn("subswap", service._remote_plugin_capabilities())
+
+                        # Disable via plugin.set_enabled -> CH_CAPABILITIES broadcasts quotas=False.
+                        toggle = _send_and_collect(
+                            service, conn, protocol.M_PLUGIN_SET_ENABLED, {"name": "subswap", "enabled": False}
+                        )
+                        self.assertTrue(toggle["ok"], toggle)
+                        cap_events = [
+                            e for e in events if e.get("t") == "evt" and e.get("c") == protocol.CH_CAPABILITIES
+                        ]
+                        self.assertTrue(cap_events)
+                        last_caps = cap_events[-1]["d"]["capabilities"]
+                        self.assertFalse(last_caps[protocol.CAPABILITY_QUOTAS])
+                        self.assertNotIn("subswap", last_caps["plugins"])
+                finally:
+                    service.stop()
