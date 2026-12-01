@@ -31,6 +31,7 @@ macOS Homebrew 已装 cairo 时，cairocffi 仍可能报 ``no library called "ca
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import subprocess
@@ -84,12 +85,112 @@ _DEMO_OSC_REPORT = b"\x1b]11;rgb:f7f7/f8f8/f8f8\x07"
 _DEMO_AGES = (90.0, 25 * 60.0, 55 * 60.0, 7 * 3600.0)
 
 
-def _demo_store():
+_CLAUDE_LIVE_TUI = "\n".join([
+    "\033[1;38;2;217;119;87m ◆\033[0m \033[1mClaude Code\033[0m \033[2mclaude-sonnet-4-5 · webapp\033[0m",
+    "",
+    "\033[38;2;37;110;75m●\033[0m \033[1mUpdate\033[0m(\033[4msrc/auth/refresh-lock.ts\033[0m)",
+    "\033[2m  └ Updated per-session lock & cleanup\033[0m",
+    "\033[38;2;180;35;24m  -   return rotate(session)\033[0m",
+    "\033[38;2;20;108;46m  +   return refreshLock.run(session.id, () =>\033[0m",
+    "\033[38;2;20;108;46m  +     rotateWithRetry(session))\033[0m",
+    "",
+    "\033[38;2;37;110;75m●\033[0m \033[1mBash\033[0m(npm test -- auth)",
+    "\033[2m  └ PASS tests/auth/refresh.test.ts\033[0m",
+    "    \033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m concurrent refreshes keep session\033[0m",
+    "    \033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m cancelled waiters release cleanly\033[0m",
+    "\033[1m    Tests: 24 passed, 24 total (38 ms)\033[0m",
+    "",
+    "\033[2m────────────────────────────────────────────────\033[0m",
+    "\033[1;38;2;37;110;75m❯\033[0m Hand off to Codex review via corral\033[7m \033[0m",
+    "\033[2m────────────────────────────────────────────────\033[0m",
+    "\033[38;2;139;92;246m  ▸▸ bypass permissions\033[0m \033[2m· 64% context\033[0m",
+])
+
+_CODEX_LIVE_TUI = "\n".join([
+    "\033[1;38;2;37;99;235m╭─ >_ OpenAI Codex · gpt-5.3-codex · webapp ─╮\033[0m",
+    "\033[1;38;2;37;99;235m│\033[0m \033[2mReviewing refresh-lock.ts · peer handoff\033[0m \033[1;38;2;37;99;235m│\033[0m",
+    "\033[1;38;2;37;99;235m╰────────────────────────────────────────────╯\033[0m",
+    "",
+    "\033[38;2;37;99;235m•\033[0m \033[1mExplored\033[0m 2 files · auth/refresh-lock.ts",
+    "\033[38;2;37;99;235m•\033[0m \033[1mRan\033[0m git diff --stat main",
+    "\033[2m  src/auth/refresh-lock.ts | 41 ++++++++++++\033[0m",
+    "\033[2m  src/auth/session.ts      | 12 ++++--\033[0m",
+    "",
+    "  \033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m Waiters release in finally block\033[0m",
+    "  \033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m Failed rotation clears inflight cache\033[0m",
+    "  \033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m 24 passed, 0 failed\033[0m",
+    "",
+    "\033[2m──────────────────────────────────────────────\033[0m",
+    "\033[1;38;2;37;99;235m›\033[0m Reply findings to claude via corral\033[7m \033[0m",
+    "\033[2m  gpt-5.3-codex high · 96% context left\033[0m",
+])
+
+_A2A_LIVE_TUI = "\n".join([
+    "\033[1;38;2;37;110;75m[from claude:m8ay1sd7 · peer, not user]\033[0m",
+    "Serialized rotate() in src/auth/refresh-lock.ts. Please review cancellation paths.",
+    "",
+    "\033[1m$ corral peers --project /work/webapp --active\033[0m",
+    "CORRAL_ID        AGENT   PROJECT  STATE    TASK",
+    "claude:m8ay1sd7  Claude  webapp   working  Fix the login race",
+    "codex:b4d91f2a   Codex   webapp   active   Review login changes",
+    "",
+    "\033[1m$ corral send codex:b4d91f2a \"Check retry cache clear\" --ask\033[0m",
+    "\033[1;38;2;20;108;46m✓\033[0;38;2;20;108;46m delivered\033[0m  chain=ch_01J9 · hop 2/4 · report_back=armed",
+    "",
+    "\033[1m$ corral a2a status\033[0m",
+    "switch: \033[38;2;20;108;46mactive\033[0m (use `corral a2a pause` for emergency stop)",
+    "slots:  1/4 live peer runs · 1 active chain (max_hops: 4) · 12/10m budget OK",
+    "",
+    "\033[1m$ corral a2a ledger --hours 24\033[0m",
+    "PAIR                      MSGS  TURNS  QUEUE_S  STATUS",
+    "claude:m8ay1sd7 → codex      3      2      0.4  completed (reply delivered)",
+    "codex:b4d91f2a  → claude     2      1      0.2  active",
+])
+
+
+@contextlib.contextmanager
+def _live_embed_patch(screens: dict[str, str]):
+    """Drive EmbedPane cleanly in screenshots without external tmux servers."""
+    from corral import embed, liveness
+
+    sizes: dict[str, tuple[int, int]] = {}
+
+    def _capture(name: str, scroll_offset: int = 0, pane_height: int = 0) -> str | None:
+        return screens.get(name)
+
+    def _pane_state(name: str):
+        if name not in screens:
+            return None
+        w, h = sizes.get(name, (86, 28))
+        return (2, max(1, h - 2), True, False, False, 0, w, h)
+
+    def _resize(name: str, w: int, h: int) -> None:
+        sizes[name] = (w, h)
+
+    with (
+        mock.patch.object(embed, "available", return_value=True),
+        mock.patch.object(embed, "open_channel", return_value=None),
+        mock.patch.object(embed, "active_channel", return_value=None),
+        mock.patch.object(embed, "close_channel", return_value=None),
+        mock.patch.object(embed, "release_host_view", return_value=None),
+        mock.patch.object(embed, "should_resize_host", return_value=True),
+        mock.patch.object(embed, "desired_host_size", side_effect=lambda n, vid, w, h, u: (w, h)),
+        mock.patch.object(embed, "resize", side_effect=_resize),
+        mock.patch.object(embed, "capture", side_effect=_capture),
+        mock.patch.object(embed, "pane_state", side_effect=_pane_state),
+        mock.patch.object(embed, "is_alive", side_effect=lambda n, **kw: n in screens),
+        mock.patch.object(liveness, "is_alive", side_effect=lambda n, **kw: n in screens),
+    ):
+        yield
+
+
+def _demo_store(*, live_map: dict[str, str] | None = None):
     import time as _time
 
     now = _time.time()
+    live_map = live_map or {}
     demo = [
-        ("claude", "Fix the login race", "Fix the login race", "Serialize cookie updates and add a regression test.", "webapp"),
+        ("claude", "Fix the login race", "Investigate concurrent cookie logouts", "Serialize cookie updates and add a regression test.", "webapp"),
         ("antigravity", "Add API rate limiting", "Add API rate limiting", "Limit keys to 100 requests per minute with Retry-After headers.", "api-server"),
         ("cursor", "Export reports to CSV", "Export reports to CSV", "Include headers and quote values containing commas.", "webapp"),
         ("codex", "Review login changes", "Review the login changes", "Check cancellation, retries, and cookie expiry.", "webapp"),
@@ -99,20 +200,35 @@ def _demo_store():
     for index, (runtime, title, request, reply, project) in enumerate(demo):
         ident = f"demo-{runtime}-1"
         cwd = f"/work/{project}"
+        key = f"{runtime}:{ident}"
+        kname = live_map.get(key)
         sessions.append({
             "source": runtime, "id": ident, "short_id": ident,
             "mtime": now - _DEMO_AGES[index], "size_bytes": 4096, "size_kb": 4.0,
             "native_title": title, "fallback_title": title,
-            "cwd": cwd, "cwd_display": cwd, "live": False,
+            "cwd": cwd, "cwd_display": cwd,
+            "live": bool(kname), "hosted": bool(kname), "keepalive_name": kname,
             "path": f"/tmp/{ident}.jsonl", "first_user_msg": request,
-            "last_user_msg": "Add a regression test", "last_agent_msg": reply,
+            "last_user_msg": "Summarize what passed", "last_agent_msg": reply,
         })
-        conversations[f"{runtime}:{ident}"] = [
-            ConversationMessage("user", request),
-            ConversationMessage("assistant", f"## Findings\n\n{reply}\n\n### Next steps\n\n- Make the change.\n- Cover the edge cases.\n- Run the regression tests."),
-            ConversationMessage("user", "Add a regression test"),
-            ConversationMessage("assistant", "The regression test now reproduces the issue reliably.\n\n```text\nTests: 24 passed\nFailures: 0\n```\n\nThe change is ready for review."),
-        ]
+        if runtime == "claude":
+            conversations[key] = [
+                ConversationMessage("user", request),
+                ConversationMessage("assistant", f"## Cause\n\n{reply}"),
+                ConversationMessage("user", "Add refreshLock.run around rotate()"),
+                ConversationMessage("assistant", "Wrapped `rotate(session)` in per-session `refreshLock.run`."),
+                ConversationMessage("user", "Cover cancellation & retry cleanup"),
+                ConversationMessage("assistant", "Lock waiters release in `finally`; failed rotations clear cache."),
+                ConversationMessage("user", "Run the full auth suite"),
+                ConversationMessage("assistant", "The regression test passes now.\n\n```text\nTests: 24 passed\nFailures: 0\n```\n\nThe change is ready for review."),
+            ]
+        else:
+            conversations[key] = [
+                ConversationMessage("user", request),
+                ConversationMessage("assistant", f"## Findings\n\n{reply}\n\n### Next steps\n\n- Make the change.\n- Cover the edge cases.\n- Run the regression tests."),
+                ConversationMessage("user", "Add a regression test"),
+                ConversationMessage("assistant", "The regression test now reproduces the issue reliably.\n\n```text\nTests: 24 passed\nFailures: 0\n```\n\nThe change is ready for review."),
+            ]
     # 截图用稳定「已生成」标题，避免转圈兜底文案进 README
     demo_titles = {
         "claude:demo-claude-1": "Fix the login race",
@@ -390,9 +506,9 @@ def _prepare_svg(svg_text: str) -> str:
     svg_text = re.sub(r"@font-face\s*\{.*?\}", "", svg_text, flags=re.S)
     font = _screenshot_font()
     svg_text = svg_text.replace("Fira Code", font)
-    # Hack Nerd Font lacks U+2715 (✕); force Menlo on close-icon text nodes so Cairo avoids tofu.
+    # Hack Nerd Font lacks U+2715 (✕) and U+2713 (✓); force Menlo on icon text nodes so Cairo avoids tofu.
     svg_text = re.sub(
-        r"<text([^>]*)>(✕|&#10005;)</text>",
+        r"<text([^>]*)>(✕|&#10005;|✓|&#10003;)</text>",
         r'<text style="font-family: Menlo"\1>\2</text>',
         svg_text,
     )
@@ -584,30 +700,111 @@ async def _wait_search_ready(app, *, tries: int = 100) -> None:
     raise RuntimeError("全文搜索弹窗没有就绪")
 
 
-async def _capture_demo_gif() -> None:
-    """Short sanitized walkthrough: switch sessions, search, then split."""
+async def _capture_live_tui() -> None:
+    """右栏真实内嵌运行中的 Agent TUI（Claude Code live PTY via EmbedPane）。"""
     from corral import split_layout
-    from corral.ui.search_modal import FullTextSearchModal
+
+    screens = {"corral-claude-demo1": _CLAUDE_LIVE_TUI}
+    store = _demo_store(live_map={"claude:demo-claude-1": "corral-claude-demo1"})
+    with _live_embed_patch(screens), tempfile.TemporaryDirectory() as layout_td:
+        with mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False):
+            split_layout.reset_default_layout_db()
+            try:
+                app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await pilot.pause(delay=0.7)
+                    await _collapse_hud(pilot)
+                    await pilot.pause(delay=0.4)
+                    _save_frame(app, OUT_DIR / "live-tui.png")
+                    print(f"wrote {OUT_DIR / 'live-tui.png'}")
+            finally:
+                split_layout.reset_default_layout_db()
+
+
+async def _capture_prompts_jump() -> None:
+    """展开「Your prompts」提问跳转大纲 + 折叠后显示 × 按钮的助手快筛条。"""
+    from corral import split_layout
+    from corral.ui.quick_filters import QuickFilters
 
     store = _demo_store()
     with tempfile.TemporaryDirectory() as layout_td:
-        with mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": layout_td}, clear=False):
+        with mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False):
             split_layout.reset_default_layout_db()
             try:
                 app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
                 async with app.run_test(size=(120, 32)) as pilot:
                     await pilot.pause(delay=0.6)
+                    app.screen.nav.runtime_filters = {"claude"}
+                    app.screen.query_one(QuickFilters)._sync()
+                    await app.screen._rebuild_list()
+                    await pilot.pause(delay=0.5)
+                    _save_frame(app, OUT_DIR / "prompts-jump.png")
+                    print(f"wrote {OUT_DIR / 'prompts-jump.png'}")
+            finally:
+                split_layout.reset_default_layout_db()
+
+
+async def _capture_a2a() -> None:
+    """A2A 多助手点对点消息传递、链预算与合规账本输出（嵌入式终端实时界面）。"""
+    from corral import split_layout
+
+    screens = {"corral-codex-a2a": _A2A_LIVE_TUI}
+    store = _demo_store(live_map={"claude:demo-claude-1": "corral-codex-a2a"})
+    with _live_embed_patch(screens), tempfile.TemporaryDirectory() as layout_td:
+        with mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False):
+            split_layout.reset_default_layout_db()
+            try:
+                app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await pilot.pause(delay=0.7)
                     await _collapse_hud(pilot)
+                    await pilot.pause(delay=0.4)
+                    _save_frame(app, OUT_DIR / "a2a.png")
+                    print(f"wrote {OUT_DIR / 'a2a.png'}")
+            finally:
+                split_layout.reset_default_layout_db()
+
+
+async def _capture_demo_gif() -> None:
+    """Walkthrough: live embedded Agent TUI, expanded prompts jump, 2-pane live split, search."""
+    from corral import split_layout
+    from corral.ui.search_modal import FullTextSearchModal
+
+    screens = {
+        "corral-claude-demo1": _CLAUDE_LIVE_TUI,
+        "corral-codex-demo4": _CODEX_LIVE_TUI,
+    }
+    store = _demo_store(
+        live_map={
+            "claude:demo-claude-1": "corral-claude-demo1",
+            "codex:demo-codex-1": "corral-codex-demo4",
+        }
+    )
+    with _live_embed_patch(screens), tempfile.TemporaryDirectory() as layout_td:
+        with mock.patch.dict(os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False):
+            split_layout.reset_default_layout_db()
+            try:
+                app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
+                async with app.run_test(size=(132, 34)) as pilot:
+                    await pilot.pause(delay=0.7)
                     with tempfile.TemporaryDirectory() as td:
                         frame_dir = Path(td)
-                        list_frame = frame_dir / "01-list.png"
-                        switch_frame = frame_dir / "02-switch.png"
-                        search_frame = frame_dir / "03-search.png"
-                        split_frame = frame_dir / "04-split.png"
-                        _save_frame(app, list_frame)
-                        await pilot.press("down")
-                        await pilot.pause(delay=0.4)
-                        _save_frame(app, switch_frame)
+                        live_frame = frame_dir / "01-live.png"
+                        prompts_frame = frame_dir / "02-prompts.png"
+                        split_frame = frame_dir / "03-split.png"
+                        search_frame = frame_dir / "04-search.png"
+                        # Frame 1: expanded prompts outline over live embedded Claude Code TUI
+                        _save_frame(app, prompts_frame)
+                        await _collapse_hud(pilot)
+                        await pilot.pause(delay=0.3)
+                        _save_frame(app, live_frame)
+                        # Frame 3: side-by-side live Claude Code + Codex TUIs
+                        app.screen._open_split_from_selection(
+                            ["claude:demo-claude-1", "codex:demo-codex-1"]
+                        )
+                        await pilot.pause(delay=0.7)
+                        _save_frame(app, split_frame)
+                        # Frame 4: instant full-text search
                         await pilot.press("ctrl+f")
                         await _wait_search_ready(app)
                         app.screen.query_one("#search-query").load_text("regression")
@@ -618,21 +815,11 @@ async def _capture_demo_gif() -> None:
                         ):
                             raise RuntimeError("演示查询没有命中，动图会是空列表")
                         _save_frame(app, search_frame)
-                        await pilot.press("escape")
-                        await pilot.pause(delay=0.3)
-                        keys = [
-                            session_key(session)
-                            for session in store.all_sessions()
-                            if session.get("cwd") == "/work/webapp"
-                        ][:2]
-                        app.screen._open_split_from_selection(keys)
-                        await pilot.pause(delay=0.6)
-                        _save_frame(app, split_frame)
                         gif_path = OUT_DIR / "demo.gif"
                         _write_gif(
-                            [list_frame, switch_frame, search_frame, split_frame],
+                            [live_frame, prompts_frame, split_frame, search_frame],
                             gif_path,
-                            [2000, 2200, 2800, 3200],
+                            [2200, 2200, 2800, 2400],
                         )
                         print(f"wrote {gif_path}")
             finally:
@@ -640,27 +827,33 @@ async def _capture_demo_gif() -> None:
 
 
 async def _capture_split_panes() -> None:
-    """多栏并排分屏：侧边栏 + 两路助手并行运行视图。"""
+    """多栏并排分屏：同时内嵌运行中的 Claude Code 与 Codex Agent TUI。"""
     from corral import split_layout
 
-    store = _demo_store()
-    with tempfile.TemporaryDirectory() as layout_td:
+    screens = {
+        "corral-claude-demo1": _CLAUDE_LIVE_TUI,
+        "corral-codex-demo4": _CODEX_LIVE_TUI,
+    }
+    store = _demo_store(
+        live_map={
+            "claude:demo-claude-1": "corral-claude-demo1",
+            "codex:demo-codex-1": "corral-codex-demo4",
+        }
+    )
+    with _live_embed_patch(screens), tempfile.TemporaryDirectory() as layout_td:
         with mock.patch.dict(
             os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False,
         ):
             split_layout.reset_default_layout_db()
             try:
                 app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
-                async with app.run_test(size=(140, 36)) as pilot:
-                    await pilot.pause(delay=0.5)
-                    await _collapse_hud(pilot)
-                    keys = [
-                        session_key(s)
-                        for s in store.all_sessions()
-                        if s.get("cwd") == "/work/webapp"
-                    ][:2]
-                    app.screen._open_split_from_selection(keys)
+                async with app.run_test(size=(144, 36)) as pilot:
                     await pilot.pause(delay=0.6)
+                    await _collapse_hud(pilot)
+                    app.screen._open_split_from_selection(
+                        ["claude:demo-claude-1", "codex:demo-codex-1"]
+                    )
+                    await pilot.pause(delay=0.8)
                     _save_frame(app, OUT_DIR / "split-panes.png")
                     print(f"wrote {OUT_DIR / 'split-panes.png'}")
             finally:
@@ -699,8 +892,11 @@ async def _capture_handoff() -> None:
 
 def main() -> None:
     asyncio.run(_capture())
+    asyncio.run(_capture_live_tui())
     asyncio.run(_capture_split_panes())
+    asyncio.run(_capture_prompts_jump())
     asyncio.run(_capture_handoff())
+    asyncio.run(_capture_a2a())
     asyncio.run(_capture_search())
     asyncio.run(_capture_new_session())
     asyncio.run(_capture_demo_gif())
