@@ -48,6 +48,22 @@ class CiStampTests(unittest.TestCase):
         _write(self.root, "tests/test_pkg.py", "assert False\n")
         self.assertFalse(ci_stamp.stamp_matches(self.root))
 
+    def test_plugin_code_and_manifest_invalidate_stamp(self):
+        _write(self.root, "plugins/subswap/bin/corral-subswap", "old\n")
+        _write(self.root, "plugins/subswap/plugin.json", '{"version":"0.1.0"}\n')
+        ci_stamp.write_stamp(self.root)
+        _write(self.root, "plugins/subswap/bin/corral-subswap", "new\n")
+        self.assertFalse(ci_stamp.stamp_matches(self.root))
+        ci_stamp.write_stamp(self.root)
+        _write(self.root, "plugins/subswap/plugin.json", '{"version":"0.1.1"}\n')
+        self.assertFalse(ci_stamp.stamp_matches(self.root))
+
+    def test_plugin_generated_artifacts_do_not_invalidate_stamp(self):
+        ci_stamp.write_stamp(self.root)
+        _write(self.root, "plugins/workflow/build/lib/pkg.py", "generated\n")
+        _write(self.root, "plugins/workflow/src/pkg.egg-info/PKG-INFO", "generated\n")
+        self.assertTrue(ci_stamp.stamp_matches(self.root))
+
     def test_docs_outside_fingerprint_do_not_invalidate(self):
         ci_stamp.write_stamp(self.root)
         _write(self.root, "docs/note.md", "hello\n")

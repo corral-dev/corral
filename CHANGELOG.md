@@ -6,6 +6,16 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## Unreleased
+
+### English
+
+- Fix official workflow-plugin installation and command discovery on Python 3.10.
+
+### 简体中文
+
+- 修复 Python 3.10 环境下官方工作流插件无法安装和识别命令的问题。
+
 ## 1.0.6
 
 ### English

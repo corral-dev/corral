@@ -2342,7 +2342,10 @@ class RemoteService:
                 "error": "Subswap plugin is not enabled on this host.",
                 "fetched_at": time.time(),
             }
-        return self.quotas.snapshot(refresh=bool(params.get("refresh")))
+        if params.get("refresh"):
+            return self.quotas.snapshot(refresh=True)
+        # The fast path starts dependency repair in the background when needed.
+        return self.quotas.fast_snapshot()
 
     def _quotas_watch(self, connection: Connection, params: dict):
         if not self._subswap_plugin_enabled():

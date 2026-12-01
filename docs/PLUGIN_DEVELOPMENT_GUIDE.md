@@ -97,6 +97,7 @@ corral-plugin-mytool/
 | `entrypoint` | Yes | Relative path inside the plugin directory (must stay within the plugin root; `chmod 0755` for `executable`, or console script name/path for `python-venv`). |
 | `describe_file` | No | Relative path to `describe.json`. |
 | `skills_dir` | No | Relative path to a directory containing `<skill-name>/SKILL.md` folders. |
+| `external_dependencies` | No | List of reviewed external dependencies, e.g. `[{"name":"subswap","minimum_version":"1.16.5"}]`. Corral accepts registered names only; arbitrary download URLs are not supported. |
 | `rpc_args` | No | Optional argv appended when Corral spawns the plugin as an on-demand JSON-RPC stdio bridge (e.g. `["--rpc-stdio"]`). |
 | `remote_namespaces` | No | Optional remote RPC prefixes (e.g. `["mytool."]`). |
 | `session_hide_prefixes` | No | Optional prompt prefixes hidden from user session lists (e.g. `["[corral-mytool:"]`). |
@@ -112,8 +113,12 @@ When Corral dispatches `corral <cmd> ...`, it executes your entrypoint via `os.e
 | `CORRAL_BIN` | Absolute path to the active `corral` executable. |
 | `CORRAL_PLUGIN_NAME` | Installed plugin `name`. |
 | `CORRAL_PLUGIN_DIR` | Installed plugin root directory under `$XDG_CONFIG_HOME/corral/plugins/<name>`. |
+| `CORRAL_DEPENDENCY_<NAME>` | Verified absolute executable path for a declared dependency, with the name uppercased and hyphens replaced by underscores. Use this path instead of resolving it again on `PATH`. |
+| `CORRAL_DEPENDENCY_<NAME>_ERROR` | Error after automatic dependency recovery fails; surface it as a structured failure. |
 | `CORRAL_STATE_DIR` | Corral state root (`~/.config/corral/state` by default). |
 | `CORRAL_ACTIVE_RUNTIMES` | Comma-separated active runtime allowlist (`claude,codex,opencode,cursor,pi,antigravity`). |
+
+On install, upgrade, and normal invocation, Corral verifies declared dependencies and automatically installs or updates incompatible ones from a registered official source. Help remains available offline. `corral plugin list` and `doctor` check locally without changing dependencies; `doctor --fix` requests repair subject to the same failure backoff. Recovery preserves accounts and plugin state, and reports persistent failures rather than claiming the plugin is ready. See [the recovery contract](design/PLUGIN_ARCHITECTURE_DESIGN.md#61-external-dependency-recovery-owner-correction-2026-11-30).
 
 ### Interacting with Core Without Importing `corral`
 

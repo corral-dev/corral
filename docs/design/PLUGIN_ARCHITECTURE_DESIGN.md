@@ -379,7 +379,13 @@ All lifecycle commands follow `agent-friendly-cli` (`--json`, `--format tsv`, `-
 | `corral plugin enable / disable <name> [--no-skill-sync]` | Toggles `enabled` in `plugin.json`, rebuilds `index.json`, and delegates skill install (`enable`) or unchanged-owned removal (`disable`) without deleting plugin binaries or venvs. |
 | `corral plugin doctor [--fix]` | Checks manifest validity, `core_api` compatibility, entrypoint executability, `.venv` Python interpreter health (detects broken symlinks after OS/Homebrew Python upgrades and can recreate `.venv` with `--fix`), index consistency, and delegated skill-sync status (`--fix` reconciles enabled/disabled skill states). |
 
-### 6.1 Python Plugin Environment Provisioning
+### 6.1 External Dependency Recovery (owner correction, 2026-11-30)
+
+A managed plugin's executable being present does not mean its external dependencies are usable. Official plugins must declare and verify the external executables and capabilities they require. If a required executable is missing or incompatible, the default user path automatically installs or updates it from the trusted official distribution and rechecks the exact executable that will run; users do not have to discover or manually upgrade the dependency. This includes a stale `subswap` that rejects `status --json --no-metrics`. An existing official plugin that cannot satisfy its bundled contract must likewise be brought up to the compatible bundled version automatically, without undoing a user's explicit disablement.
+
+Installation and recovery must preserve user accounts, credentials and plugin state, avoid downgrades, verify the obtained artifact and its capabilities before activation, and use staged atomic replacement or rollback. Concurrent requests must share one bounded repair; transient failures retry with backoff, while unsupported platforms, unavailable sources or permissions produce actionable errors after recovery fails. Failed recovery must not block Corral's core session features, and must not be reported as a healthy plugin. The repair must work for CLI, Mac and iPhone consumers on the host's normal path, including hosts upgraded from an older installation. Tests cover missing, stale, shadowed, concurrent and failed dependencies, including a clean installed-artifact path.
+
+### 6.2 Python Plugin Environment Provisioning
 
 Stock CLI artifacts carry the official plugin sources so terminal and paired-client installs do not depend on a developer checkout. Provisioning builds from a temporary copy because Python build backends write metadata into the build source; the shipped bundle must remain read-only. Bundled A2A preserves existing `corral send` and `corral a2a` invocations without writing plugin state on startup; an explicitly disabled installation still disables those commands.
 
@@ -512,7 +518,7 @@ All requests share the existing `corral.v2` request/response envelope (`{"t":"re
 
 | Method | Request Params | Response / Async Behavior | Notes |
 |---|---|---|---|
-| `plugin.list` | `{}` | `{version, healthy, plugins, catalog, path_plugins}` | Fast read from `index.json` + `OFFICIAL_PLUGINS` metadata; never executes plugin binaries. |
+| `plugin.list` | `{}` | `{version, healthy, plugins, catalog, path_plugins}` | Reads `index.json` and `OFFICIAL_PLUGINS` metadata and locally probes declared external dependencies with short-lived caching; never downloads or executes a plugin entrypoint. |
 | `plugin.watch` | `{}` | Subscribes `CH_PLUGINS` and returns initial `plugin.list` snapshot. | Mirrors `quotas.watch` lifecycle. |
 | `plugin.unwatch` | `{}` | Unsubscribes `CH_PLUGINS`. | Called when closing Settings / leaving `HostPluginsView`. |
 | `plugin.set_enabled` | `{name, enabled}` | `{plugin, capabilities_plugins}` | Atomic toggle (~5 ms); broadcasts `CH_PLUGINS` snapshot + `capabilities.changed`. |

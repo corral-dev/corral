@@ -102,6 +102,8 @@ class ReexecTests(unittest.TestCase):
         argv = ["/opt/homebrew/opt/corral/libexec/bin/python", "-m", "corral", "remote", "_serve"]
         with (
             mock.patch.object(daemon, "RemoteDaemon", return_value=fake),
+            mock.patch("corral.plugins.ensure_default_official_plugins"),
+            mock.patch.object(remote_cli, "_start_plugin_dependency_recovery"),
             mock.patch("corral.observe.install_stack_dumps"),
             mock.patch.object(remote_cli.remote_autostart, "serve_argv", return_value=argv),
             mock.patch.object(remote_cli.os, "execv") as execv,

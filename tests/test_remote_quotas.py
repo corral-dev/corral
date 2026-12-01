@@ -86,11 +86,46 @@ def _send_and_collect(service: RemoteService, conn: Connection, method: str, par
 
 
 class QuotaFetchTests(unittest.TestCase):
-    def test_missing_subswap_binary_returns_not_installed(self) -> None:
-        with mock.patch("corral.remote.quotas.find_subswap_binary", return_value=None):
+    def test_missing_subswap_starts_with_pending_without_blocking(self) -> None:
+        with (
+            mock.patch("corral.remote.quotas.find_subswap_binary", return_value=None),
+            mock.patch("corral.remote.quotas.ensure_dependency") as ensure,
+        ):
+            res = fetch_subswap_quotas(refresh=False)
+        self.assertFalse(res["available"])
+        self.assertTrue(res["pending"])
+        self.assertEqual(res["reason"], "dependency_repairing")
+        ensure.assert_not_called()
+
+    def test_refresh_repairs_missing_dependency_and_uses_verified_path(self) -> None:
+        repaired_path = "/tmp/corral-managed/subswap"
+        with (
+            mock.patch("corral.remote.quotas.find_subswap_binary", return_value=None),
+            mock.patch(
+                "corral.remote.quotas.ensure_dependency",
+                return_value={"ok": True, "path": repaired_path, "repaired": True},
+            ) as ensure,
+            mock.patch(
+                "corral.remote.quotas.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(_sample_snapshot()), ""),
+            ) as run,
+        ):
+            res = fetch_subswap_quotas(refresh=True)
+        self.assertTrue(res["available"])
+        ensure.assert_called_once_with("subswap")
+        self.assertEqual(run.call_args.args[0][0], repaired_path)
+
+    def test_refresh_reports_automatic_repair_failure(self) -> None:
+        with (
+            mock.patch("corral.remote.quotas.find_subswap_binary", return_value=None),
+            mock.patch(
+                "corral.remote.quotas.ensure_dependency",
+                return_value={"ok": False, "path": None, "issue": "download_failed: offline"},
+            ),
+        ):
             res = fetch_subswap_quotas(refresh=True)
         self.assertFalse(res["available"])
-        self.assertEqual(res["reason"], "subswap_not_installed")
+        self.assertEqual(res["error"], "download_failed: offline")
 
     def test_old_cli_without_refresh_falls_back_to_plain_status(self) -> None:
         calls: list[list[str]] = []
@@ -119,6 +154,73 @@ class QuotaFetchTests(unittest.TestCase):
 
 
 class QuotaHubAndServiceTests(unittest.TestCase):
+    def test_pending_dependency_repairs_once_in_background_and_pushes_snapshot(self) -> None:
+        repair_started = threading.Event()
+        release_repair = threading.Event()
+        pushed = threading.Event()
+        calls: list[bool] = []
+        events: list[dict] = []
+
+        def fetcher(refresh: bool) -> dict:
+            calls.append(refresh)
+            if not refresh:
+                return {"available": False, "pending": True, "reason": "dependency_repairing"}
+            repair_started.set()
+            release_repair.wait(timeout=3)
+            return {"available": True, "snapshot": _sample_snapshot(), "fetched_at": time.time()}
+
+        def on_event(_channel: str, payload: dict) -> None:
+            events.append(payload)
+            pushed.set()
+
+        hub = QuotaHub(fetcher=fetcher, on_event=on_event)
+        try:
+            start = time.monotonic()
+            first = hub.fast_snapshot()
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertTrue(first["pending"])
+            self.assertTrue(repair_started.wait(timeout=1))
+            for _ in range(5):
+                self.assertTrue(hub.fast_snapshot()["pending"])
+            self.assertEqual(calls.count(True), 1)
+            release_repair.set()
+            self.assertTrue(pushed.wait(timeout=2))
+            self.assertTrue(events[-1]["available"])
+            self.assertTrue(hub.fast_snapshot()["available"])
+        finally:
+            release_repair.set()
+            hub.stop()
+
+    def test_plain_remote_snapshot_starts_automatic_repair_without_blocking(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def fetcher(refresh: bool) -> dict:
+            if not refresh:
+                return {"available": False, "pending": True, "reason": "dependency_repairing"}
+            started.set()
+            release.wait(timeout=2)
+            return {"available": True, "snapshot": _sample_snapshot(), "fetched_at": time.time()}
+
+        hub = QuotaHub(fetcher=fetcher)
+        service = RemoteService(_MinimalHub(), quotas=hub)  # type: ignore[arg-type]
+        conn = Connection("pk-pending", lambda _msg: None)
+        conn.paired = True
+        conn.access = "readonly"
+        try:
+            with (
+                mock.patch.object(service, "is_known_device", return_value=True),
+                mock.patch.object(service, "device_access", return_value="readonly"),
+            ):
+                before = time.monotonic()
+                reply = _send_and_collect(service, conn, protocol.M_QUOTAS_SNAPSHOT, {"refresh": False})
+                self.assertLess(time.monotonic() - before, 0.5)
+                self.assertTrue(reply["d"]["pending"])
+                self.assertTrue(started.wait(timeout=1))
+        finally:
+            release.set()
+            service.stop()
+
     def test_readonly_capability_and_no_write_rpc(self) -> None:
         events: list[tuple[str, dict]] = []
         hub = QuotaHub(
@@ -333,7 +435,9 @@ class QuotaHubAndServiceTests(unittest.TestCase):
                         self.assertEqual(res["d"]["reason"], "plugin_disabled")
 
                         # Install official subswap plugin -> quotas capability becomes True.
-                        plugins.install_plugin(str(subswap_src), editable=True, sync_skills=False)
+                        plugins.install_plugin(
+                            str(subswap_src), editable=True, sync_skills=False, ensure_dependencies=False
+                        )
                         self.assertTrue(service._subswap_plugin_enabled())
                         self.assertIn("subswap", service._remote_plugin_capabilities())
 

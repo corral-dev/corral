@@ -95,7 +95,7 @@ class PluginHub:
             return f"{int(time.time())}.{self._version_seq}"
 
     def snapshot(self) -> dict[str, Any]:
-        """Build the fast current plugin snapshot without running plugin binaries."""
+        """Read plugin metadata and check declared dependencies without repairing them."""
         index = plugins.load_index()
         listed = plugins.list_plugins()
         index_plugins = index.get("plugins") or {}
@@ -117,7 +117,7 @@ class PluginHub:
             issue: str | None = None
             if status != "ready":
                 healthy = False
-                issue = f"Broken plugin entrypoint: {item.get('entrypoint') or name}"
+                issue = str(item.get("issue") or f"Broken plugin entrypoint: {item.get('entrypoint') or name}")
             skills = skill_sync.discover_skill_names(entry.get("skills_dir"))
             installed_items.append(
                 {
@@ -143,7 +143,7 @@ class PluginHub:
             catalog_items.append(
                 {
                     "name": name,
-                    "latest_version": "0.1.0",
+                    "latest_version": plugins._bundled_official_version(name)[0] or "",
                     "description": str(info.get("description") or ""),
                     "installed": False,
                     "commands": list(info.get("commands") or []),

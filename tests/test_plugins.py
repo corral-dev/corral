@@ -75,6 +75,16 @@ class PluginManifestAndIndexTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    def test_console_script_discovery_uses_tomli_when_tomllib_is_unavailable(self) -> None:
+        pyproject = self.src / "pyproject.toml"
+        pyproject.write_text('[project.scripts]\nworkflow = "corral_workflow.cli:main"\n', encoding="utf-8")
+        parser = SimpleNamespace(
+            loads=mock.Mock(return_value={"project": {"scripts": {"workflow": "corral_workflow.cli:main"}}})
+        )
+        with mock.patch.dict(sys.modules, {"tomllib": None, "tomli": parser}):
+            self.assertEqual(plugins._discover_console_script(self.src), "corral_workflow.cli:main")
+        parser.loads.assert_called_once_with(pyproject.read_text(encoding="utf-8"))
+
     def test_manifest_validation_rejects_bad_schema_traversal_and_reserved_commands(self) -> None:
         pdir = self.src / "bad"
         pdir.mkdir()

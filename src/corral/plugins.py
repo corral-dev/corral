@@ -17,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +109,16 @@ OFFICIAL_PLUGINS: dict[str, dict[str, Any]] = {
 }
 
 
+#: External executables Core may verify and repair from a reviewed distribution.
+#: A manifest may only name these; any other name is rejected so an untrusted
+#: plugin can never steer Core toward a new download source.
+TRUSTED_EXTERNAL_DEPENDENCIES: frozenset[str] = frozenset({"subswap"})
+_EXTERNAL_DEPENDENCY_KEYS: frozenset[str] = frozenset({"name", "minimum_version"})
+_VERSION_RE = re.compile(r"^v?\d{1,4}(?:\.\d{1,4}){0,3}(?:[-+][0-9A-Za-z][0-9A-Za-z.-]{0,31})?$")
+_DEPENDENCY_HELP_TOKENS: frozenset[str] = frozenset({"-h", "--help"})
+_DEPENDENCY_CHECK_TTL_SECONDS = 5.0
+
+
 class PluginError(Exception):
     """Structured plugin error rendered as an agent-friendly JSON envelope."""
 
@@ -194,6 +206,157 @@ def _is_executable_safe(path: Path) -> bool:
     return bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
 
 
+def _version_key(value: str) -> tuple[tuple[int, ...], int] | None:
+    """Parse ``1.16.5`` / ``v1.16.5-rc1`` into a comparable key (pre-release sorts lower)."""
+    text = str(value or "").strip().lower()
+    if text.startswith("v"):
+        text = text[1:]
+    text = text.split("+", 1)[0]
+    release, _, prerelease = text.partition("-")
+    try:
+        numbers = tuple(int(part) for part in release.split("."))
+    except ValueError:
+        return None
+    return numbers, 0 if prerelease else 1
+
+
+def _version_is_newer(candidate: str, current: str) -> bool:
+    cand = _version_key(candidate)
+    cur = _version_key(current)
+    if cand is None or cur is None:
+        return False
+    return cand > cur
+
+
+def _validate_core_api(requirement: str) -> None:
+    """Enforce the comma-separated comparison range declared by a plugin."""
+    if not requirement:
+        return
+    host_text = _core_version()
+    host = _version_key(host_text)
+    if host is None:
+        raise PluginError("incompatible_core_api", f"Cannot determine Corral Core version {host_text!r}.")
+
+    def comparable(version: tuple[tuple[int, ...], int]) -> tuple[tuple[int, ...], int]:
+        numbers, stable = version
+        return numbers + (0,) * max(0, 4 - len(numbers)), stable
+
+    for raw in requirement.split(","):
+        term = raw.strip()
+        match = re.fullmatch(r"(>=|<=|==|!=|>|<)\s*(v?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)", term)
+        if not match:
+            raise PluginError("invalid_manifest", f"Invalid core_api requirement {requirement!r}.", EXIT_USAGE)
+        required = _version_key(match.group(2))
+        if required is None:
+            raise PluginError("invalid_manifest", f"Invalid core_api requirement {requirement!r}.", EXIT_USAGE)
+        left, right = comparable(host), comparable(required)
+        satisfies = {
+            ">=": left >= right,
+            "<=": left <= right,
+            "==": left == right,
+            "!=": left != right,
+            ">": left > right,
+            "<": left < right,
+        }[match.group(1)]
+        if not satisfies:
+            raise PluginError(
+                "incompatible_core_api",
+                f"Plugin requires Corral Core {requirement}; installed version is {host_text}.",
+                EXIT_ERROR,
+            )
+
+
+def _minimum_version_issue(name: str, version: str | None, minimum: str) -> str | None:
+    """Return why ``version`` cannot satisfy ``minimum``; ``None`` means satisfied."""
+    if not minimum:
+        return None
+    need = _version_key(minimum)
+    if need is None:
+        return f"invalid minimum_version {minimum!r} for {name}"
+    have = _version_key(version or "")
+    if have is None:
+        return f"cannot verify {name} version; requires >= {minimum}"
+    if have < need:
+        return f"{name} {version} is older than required {minimum}"
+    return None
+
+
+def _normalize_external_dependencies(raw: Any, *, strict: bool) -> list[dict[str, str]]:
+    """Validate declared external dependencies; ``strict`` raises, lenient skips."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        if strict:
+            raise PluginError("invalid_manifest", "external_dependencies must be a list.", EXIT_USAGE)
+        return []
+    supported = ", ".join(sorted(TRUSTED_EXTERNAL_DEPENDENCIES))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            if strict:
+                raise PluginError(
+                    "invalid_manifest",
+                    "Each external_dependencies entry must be an object with name and minimum_version.",
+                    EXIT_USAGE,
+                )
+            continue
+        unknown = sorted(set(item) - _EXTERNAL_DEPENDENCY_KEYS)
+        if unknown:
+            if strict:
+                raise PluginError(
+                    "invalid_manifest",
+                    f"Unsupported external_dependencies field(s): {', '.join(unknown)}.",
+                    EXIT_USAGE,
+                )
+            continue
+        dep_name = item.get("name")
+        if not isinstance(dep_name, str) or not _CMD_RE.match(dep_name):
+            if strict:
+                raise PluginError(
+                    "invalid_manifest", f"Invalid external dependency name {dep_name!r}.", EXIT_USAGE
+                )
+            continue
+        if dep_name not in TRUSTED_EXTERNAL_DEPENDENCIES:
+            if strict:
+                raise PluginError(
+                    "untrusted_external_dependency",
+                    f"External dependency {dep_name!r} is not trusted by Corral (supported: {supported}).",
+                    EXIT_USAGE,
+                    hint="Corral only verifies and repairs dependencies with a reviewed official source.",
+                )
+            continue
+        minimum = item.get("minimum_version", "")
+        if minimum is None:
+            minimum = ""
+        if not isinstance(minimum, str):
+            if strict:
+                raise PluginError(
+                    "invalid_manifest",
+                    f"minimum_version for {dep_name!r} must be a string.",
+                    EXIT_USAGE,
+                )
+            continue
+        minimum = minimum.strip()
+        if minimum and not _VERSION_RE.match(minimum):
+            if strict:
+                raise PluginError(
+                    "invalid_manifest",
+                    f"Invalid minimum_version {minimum!r} for external dependency {dep_name!r}.",
+                    EXIT_USAGE,
+                )
+            continue
+        if dep_name in seen:
+            if strict:
+                raise PluginError(
+                    "invalid_manifest", f"Duplicate external dependency {dep_name!r}.", EXIT_USAGE
+                )
+            continue
+        seen.add(dep_name)
+        out.append({"name": dep_name, "minimum_version": minimum})
+    return out
+
+
 def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool = True) -> dict[str, Any]:
     """Validate a ``plugin.json`` manifest and resolve safe paths."""
     if not isinstance(data, dict):
@@ -210,6 +373,10 @@ def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool =
     version = data.get("version")
     if not isinstance(version, str) or not version.strip():
         raise PluginError("invalid_manifest", "Plugin version must be a non-empty string.", EXIT_USAGE)
+    core_api = data.get("core_api", "")
+    if not isinstance(core_api, str):
+        raise PluginError("invalid_manifest", "core_api must be a version range string.", EXIT_USAGE)
+    _validate_core_api(core_api.strip())
 
     raw_cmds = data.get("commands")
     if not isinstance(raw_cmds, list) or not raw_cmds:
@@ -255,13 +422,16 @@ def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool =
     rpc_args = [
         str(a) for a in (data.get("rpc_args") or []) if isinstance(a, str) and a
     ]
+    external_dependencies = _normalize_external_dependencies(
+        data.get("external_dependencies"), strict=True
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "name": name,
         "version": version.strip(),
         "description": str(data.get("description") or "").strip(),
-        "core_api": str(data.get("core_api") or "").strip(),
+        "core_api": core_api.strip(),
         "runtime": str(data.get("runtime") or "executable").strip(),
         "commands": commands,
         "entrypoint_rel": str(entrypoint_rel),
@@ -271,6 +441,7 @@ def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool =
         "skills_dir": str(skills_path) if skills_path is not None else None,
         "session_hide_prefixes": hide_prefixes,
         "remote_namespaces": remote_ns,
+        "external_dependencies": external_dependencies,
         "enabled": bool(data.get("enabled", True)),
         "plugin_dir": str(plugin_dir.resolve()),
         "source": data.get("source") if isinstance(data.get("source"), dict) else {},
@@ -336,6 +507,7 @@ def _compile_index(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "skills_dir": spec["skills_dir"],
             "session_hide_prefixes": list(spec["session_hide_prefixes"]),
             "remote_namespaces": list(spec["remote_namespaces"]),
+            "external_dependencies": [dict(dep) for dep in spec.get("external_dependencies") or []],
             "plugin_dir": spec["plugin_dir"],
             "enabled": enabled,
             "source": spec.get("source") or {},
@@ -418,7 +590,12 @@ def load_index(root: Path | str | None = None) -> dict[str, Any]:
 
 
 def resolve_command(cmd: str, *, root: Path | str | None = None) -> dict[str, Any] | None:
-    """Resolve an enabled installed plugin descriptor for top-level command ``cmd``."""
+    """Resolve an enabled installed plugin descriptor for top-level command ``cmd``.
+
+    A stale bundled official plugin is upgraded in place before it runs, so a
+    host upgraded with an older plugin install never keeps executing the old
+    bundled contract. Failures leave the previous install untouched.
+    """
     if not cmd or cmd in RESERVED_COMMANDS:
         return None
     index = load_index(root)
@@ -427,6 +604,13 @@ def resolve_command(cmd: str, *, root: Path | str | None = None) -> dict[str, An
         return None
     entry = index.get("plugins", {}).get(plugin_name)
     if not isinstance(entry, dict) or not entry.get("enabled", True):
+        return None
+    upgraded = _auto_upgrade_official_plugin(plugin_name, entry, root=root)
+    if upgraded is not None and upgraded.get("removed"):
+        return None
+    if upgraded is not None and isinstance(upgraded.get("entry"), dict):
+        entry = upgraded["entry"]
+    if not entry.get("enabled", True):
         return None
     result = dict(entry)
     result["name"] = plugin_name
@@ -591,6 +775,190 @@ def build_plugin_env(plugin: dict[str, Any], *, base_env: dict[str, str] | None 
     return env
 
 
+def _dependency_helper() -> Any | None:
+    """Import the optional dependency runtime lazily.
+
+    The module is developed independently and may be absent from a given
+    build; callers must treat ``None`` as "dependency checks unavailable"
+    instead of failing plugin management outright.
+    """
+    try:
+        from corral import external_dependencies
+    except Exception:
+        return None
+    return external_dependencies
+
+
+_DEPENDENCY_CHECK_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _reset_dependency_cache(name: str | None = None) -> None:
+    """Drop memoized probe results (used after repairs and by tests)."""
+    if name is None:
+        _DEPENDENCY_CHECK_CACHE.clear()
+        return
+    for key in [k for k in _DEPENDENCY_CHECK_CACHE if f"|{name}|" in k]:
+        _DEPENDENCY_CHECK_CACHE.pop(key, None)
+
+
+def _short_issue(text: Any, *, limit: int = 240) -> str:
+    collapsed = " ".join(str(text or "").split()) or "external dependency is unavailable"
+    return collapsed if len(collapsed) <= limit else collapsed[: limit - 3] + "..."
+
+
+def _declared_dependencies(plugin: dict[str, Any]) -> list[dict[str, str]]:
+    """Return trusted dependency declarations for ``plugin``.
+
+    Older ``index.json`` files predate the field, so fall back to the installed
+    ``plugin.json`` once per execution/listing instead of requiring an index
+    rebuild before an upgraded host can repair its dependencies.
+    """
+    if not isinstance(plugin, dict):
+        return []
+    raw = plugin.get("external_dependencies")
+    if isinstance(raw, list):
+        return _normalize_external_dependencies(raw, strict=False)
+    plugin_dir = plugin.get("plugin_dir")
+    if not isinstance(plugin_dir, str) or not plugin_dir:
+        return []
+    try:
+        manifest = _read_json(Path(plugin_dir) / "plugin.json")
+    except (OSError, ValueError):
+        return []
+    if not isinstance(manifest, dict):
+        return []
+    return _normalize_external_dependencies(manifest.get("external_dependencies"), strict=False)
+
+
+def _dependency_result(
+    dep: dict[str, str],
+    *,
+    ok: bool = False,
+    path: str | None = None,
+    version: str | None = None,
+    issue: Any = None,
+    repaired: bool = False,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "name": dep["name"],
+        "ok": bool(ok),
+        "path": path,
+        "version": version,
+        "issue": None if ok else _short_issue(issue),
+        "repaired": bool(repaired),
+    }
+    if dep.get("minimum_version"):
+        result["minimum_version"] = dep["minimum_version"]
+    return result
+
+
+def _normalize_dependency_result(dep: dict[str, str], raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return _dependency_result(dep, issue="dependency runtime returned a non-object result")
+    ok = bool(raw.get("ok"))
+    path = raw.get("path") if isinstance(raw.get("path"), str) and raw.get("path") else None
+    version = raw.get("version") if isinstance(raw.get("version"), str) else None
+    issue = raw.get("issue") if isinstance(raw.get("issue"), str) and raw.get("issue", "").strip() else None
+    repaired = bool(raw.get("repaired"))
+    if ok and not path:
+        ok = False
+        issue = issue or f"{dep['name']} resolution returned no executable path"
+    if ok:
+        version_issue = _minimum_version_issue(dep["name"], version, dep.get("minimum_version") or "")
+        if version_issue:
+            ok = False
+            issue = version_issue
+    return _dependency_result(
+        dep, ok=ok, path=path, version=version, issue=issue, repaired=repaired
+    )
+
+
+def _dependency_probe(dep: dict[str, str], *, action: str) -> dict[str, Any]:
+    """Run one read-only check or one repair attempt for a trusted dependency."""
+    name = dep["name"]
+    minimum = dep.get("minimum_version") or ""
+    cache_key = f"{action}|{name}|{minimum}"
+    now = time.monotonic()
+    if action == "check":
+        cached = _DEPENDENCY_CHECK_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _DEPENDENCY_CHECK_TTL_SECONDS:
+            return dict(cached[1])
+    helper = _dependency_helper()
+    if helper is None:
+        result = _dependency_result(
+            dep, issue="external dependency runtime is unavailable in this Corral build"
+        )
+    else:
+        func = getattr(helper, "ensure_dependency" if action == "ensure" else "check_dependency", None)
+        if not callable(func):
+            result = _dependency_result(
+                dep, issue=f"external dependency runtime lacks {action}_dependency()"
+            )
+        else:
+            try:
+                raw = func(name, minimum_version=minimum or None)
+            except Exception as exc:  # noqa: BLE001 - a broken helper must not break Core
+                result = _dependency_result(dep, issue=exc)
+            else:
+                result = _normalize_dependency_result(dep, raw)
+    if action == "check":
+        _DEPENDENCY_CHECK_CACHE[cache_key] = (now, dict(result))
+    else:
+        _reset_dependency_cache(name)
+    return result
+
+
+def plugin_dependency_status(plugin: dict[str, Any], *, repair: bool = False) -> list[dict[str, Any]]:
+    """Check (default, read-only) or repair a plugin's declared external dependencies."""
+    deps = _declared_dependencies(plugin)
+    if not deps:
+        return []
+    return [_dependency_probe(dep, action="ensure" if repair else "check") for dep in deps]
+
+
+def check_plugin_dependencies(plugin: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pure read-only dependency probe used by ``plugin list`` / ``plugin doctor``."""
+    return plugin_dependency_status(plugin, repair=False)
+
+
+def ensure_plugin_dependencies(plugin: dict[str, Any]) -> list[dict[str, Any]]:
+    """Best-effort automatic repair used by install/upgrade, exec and ``doctor --fix``."""
+    return plugin_dependency_status(plugin, repair=True)
+
+
+def _dependency_issue_summary(results: list[dict[str, Any]]) -> str | None:
+    issues: list[str] = []
+    for result in results:
+        if result.get("ok"):
+            continue
+        issue = str(result.get("issue") or f"{result.get('name')} is unavailable")
+        if issue not in issues:
+            issues.append(issue)
+    return "; ".join(issues) or None
+
+
+def dependency_exec_env(plugin: dict[str, Any], argv: list[str]) -> dict[str, str | None]:
+    """Resolve declared dependencies right before execution.
+
+    ``None`` values remove an inherited variable so a stale parent value can
+    never mask the freshly verified executable. ``--help``/``-h`` stay offline.
+    """
+    deps = _declared_dependencies(plugin)
+    if not deps or any(str(tok) in _DEPENDENCY_HELP_TOKENS for tok in argv):
+        return {}
+    overrides: dict[str, str | None] = {}
+    for dep in deps:
+        var = "CORRAL_DEPENDENCY_" + dep["name"].upper().replace("-", "_")
+        result = _dependency_probe(dep, action="ensure")
+        if result.get("ok") and result.get("path"):
+            overrides[var] = str(result["path"])
+            overrides[var + "_ERROR"] = None
+        else:
+            overrides[var] = None
+            overrides[var + "_ERROR"] = _short_issue(result.get("issue"))
+    return overrides
+
+
 def exec_plugin(plugin: dict[str, Any], argv: list[str]) -> int:
     """Execute an installed plugin entrypoint with injected Corral context."""
     entrypoint = Path(str(plugin["entrypoint"]))
@@ -603,6 +971,15 @@ def exec_plugin(plugin: dict[str, Any], argv: list[str]) -> int:
             next_commands=[f"{corral_bin()} plugin doctor --fix"],
         )
     env = build_plugin_env(plugin)
+    try:
+        dependency_env = dependency_exec_env(plugin, argv)
+    except Exception:  # noqa: BLE001 - dependency recovery must never block the plugin
+        dependency_env = {}
+    for key, value in dependency_env.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
     cmd = [str(entrypoint), *argv]
     if os.name != "nt" and os.environ.get("CORRAL_PLUGIN_NO_EXEC") != "1":
         try:
@@ -657,6 +1034,130 @@ def _find_official_source(name: str) -> Path | None:
     return None
 
 
+#: One automatic upgrade attempt per process/version pair: a failed upgrade is
+#: retried on the next Corral invocation, never in a loop inside one process.
+_AUTO_UPGRADE_ATTEMPTED: dict[str, float] = {}
+_AUTO_UPGRADE_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _official_upgrade_lock(root: Path, name: str):
+    """Serialize automatic replacement of one official plugin across processes."""
+    import fcntl
+
+    if not _AUTO_UPGRADE_THREAD_LOCK.acquire(timeout=10):
+        yield False
+        return
+    fd: int | None = None
+    try:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(root / f".upgrade-{name}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        _AUTO_UPGRADE_THREAD_LOCK.release()
+
+
+def _bundled_official_version(name: str) -> tuple[str | None, Path | None]:
+    src = _find_official_source(name)
+    if src is None:
+        return None, None
+    try:
+        raw = _read_json(src / "plugin.json")
+    except (OSError, ValueError):
+        return None, src
+    if not isinstance(raw, dict):
+        return None, src
+    version = str(raw.get("version") or "").strip()
+    return (version or None), src
+
+
+def _official_install_source(entry: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """Return the recorded source only for a genuinely official, non-editable install."""
+    if name not in OFFICIAL_PLUGINS:
+        return None
+    source = entry.get("source")
+    if not isinstance(source, dict) or source.get("official_name") != name:
+        return None
+    if source.get("type") == "editable":
+        return None
+    return source
+
+
+def _auto_upgrade_official_plugin(
+    name: str,
+    entry: dict[str, Any],
+    *,
+    root: Path | str | None = None,
+    sync_skills: bool = False,
+) -> dict[str, Any] | None:
+    """Upgrade a stale bundled official plugin in place, preserving enabled state.
+
+    Returns ``{"entry": ..., "error": ...}`` when an upgrade was attempted and
+    ``None`` when nothing needed to happen (third-party, editable, disabled,
+    current, newer-than-bundled or recently attempted).
+    """
+    if os.environ.get("CORRAL_PLUGIN_AUTO_UPGRADE") == "0":
+        return None
+    source = _official_install_source(entry, name)
+    if source is None or not entry.get("enabled", True):
+        return None
+    installed_version = str(entry.get("version") or "").strip()
+    bundled_version, _src = _bundled_official_version(name)
+    if not bundled_version or not _version_is_newer(bundled_version, installed_version):
+        return None
+    p_root = plugins_dir(root)
+    attempt_key = f"{p_root}|{name}|{installed_version}->{bundled_version}"
+    now = time.monotonic()
+    if now - _AUTO_UPGRADE_ATTEMPTED.get(attempt_key, float("-inf")) < 60:
+        return None
+    _AUTO_UPGRADE_ATTEMPTED[attempt_key] = now
+    try:
+        with _official_upgrade_lock(p_root, name) as acquired:
+            if not acquired:
+                return {"entry": None, "error": f"another process is upgrading {name!r}"}
+            latest = load_index(p_root).get("plugins", {}).get(name)
+            if not isinstance(latest, dict):
+                return {"entry": None, "removed": True, "error": None}
+            if not latest.get("enabled", True) or _official_install_source(latest, name) is None:
+                return {"entry": latest, "error": None}
+            if not _version_is_newer(bundled_version, str(latest.get("version") or "")):
+                return {"entry": latest, "error": None}
+            install_plugin(
+                name,
+                python_exe=source.get("python") if isinstance(source.get("python"), str) else None,
+                sync_skills=sync_skills,
+                ensure_dependencies=False,
+                root=p_root,
+            )
+    except Exception as exc:  # noqa: BLE001 - a failed upgrade must never break Core
+        try:
+            from corral import observe
+
+            observe.event("plugin_auto_upgrade_failed", plugin=name, error=str(exc)[:200])
+        except Exception:
+            pass
+        return {"entry": None, "error": str(exc) or exc.__class__.__name__}
+    fresh = load_index(p_root).get("plugins", {}).get(name)
+    if not isinstance(fresh, dict):
+        return {"entry": None, "error": f"upgrade of {name!r} did not publish a valid index entry"}
+    return {"entry": fresh, "error": None}
+
+
 def use_bundled_a2a(command: str, *, root: Path | str | None = None) -> bool:
     if command not in OFFICIAL_PLUGINS["a2a"]["commands"]:
         return False
@@ -673,7 +1174,10 @@ def _discover_console_script(src_dir: Path) -> str | None:
     if not pyproject.is_file():
         return None
     try:
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
 
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         scripts = ((data.get("project") or {}).get("scripts")) or {}
@@ -829,9 +1333,16 @@ def install_plugin(
     dry_run: bool = False,
     python_exe: str | None = None,
     sync_skills: bool = True,
+    ensure_dependencies: bool = True,
     root: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Install a plugin from an official name or local directory into ``plugins/``."""
+    """Install a plugin from an official name or local directory into ``plugins/``.
+
+    ``ensure_dependencies`` attempts automatic external-dependency repair after
+    activation. A failed repair keeps the installed plugin (and its retryable
+    issue) instead of rolling back or blocking Core; ``dry_run`` never probes
+    or repairs anything.
+    """
     p_root = plugins_dir(root)
     raw_spec = str(spec or "").strip()
     if not raw_spec:
@@ -1005,6 +1516,9 @@ def install_plugin(
 
     skill_sync_result: dict[str, Any] | None = None
     installed_entry = index["plugins"][name]
+    dependency_results: list[dict[str, Any]] = []
+    if ensure_dependencies:
+        dependency_results = ensure_plugin_dependencies(installed_entry)
     if sync_skills and installed_entry.get("skills_dir"):
         skill_sync_result = sync_plugin_skills(name, installed_entry["skills_dir"], dry_run=False)
 
@@ -1019,6 +1533,14 @@ def install_plugin(
     }
     if skill_sync_result is not None:
         out_install["skill_sync"] = skill_sync_result
+    if dependency_results:
+        out_install["external_dependencies"] = dependency_results
+        failed_dependencies = [r for r in dependency_results if not r.get("ok")]
+        out_install["status"] = "dependency_issue" if failed_dependencies else "ready"
+        if failed_dependencies:
+            retry = f"{corral_bin()} plugin doctor --fix"
+            out_install["issues"] = [str(r.get("issue") or r["name"]) for r in failed_dependencies]
+            out_install["retry_command"] = retry
     return out_install
 
 
@@ -1056,6 +1578,7 @@ def upgrade_plugin(
             dry_run=dry_run,
             python_exe=src.get("python"),
             sync_skills=sync_skills and was_enabled,
+            ensure_dependencies=was_enabled and not dry_run,
             root=p_root,
         )
         if not was_enabled and not dry_run:
@@ -1185,18 +1708,32 @@ def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
         if not isinstance(entry, dict):
             continue
         ep = Path(str(entry.get("entrypoint") or ""))
-        healthy = _is_executable_safe(ep)
-        items.append(
-            {
-                "name": name,
-                "version": str(entry.get("version") or ""),
-                "enabled": bool(entry.get("enabled", True)),
-                "commands": list(entry.get("commands") or []),
-                "runtime": str(entry.get("runtime") or "executable"),
-                "status": "ready" if healthy else "broken_entrypoint",
-                "entrypoint": str(ep),
-            }
-        )
+        status = "ready"
+        issue: str | None = None
+        if not _is_executable_safe(ep):
+            status = "broken_entrypoint"
+            issue = f"missing entrypoint: {ep}" if not ep.is_file() else f"entrypoint not executable: {ep}"
+        dependency_results = check_plugin_dependencies(entry)
+        if dependency_results:
+            dependency_issue = _dependency_issue_summary(dependency_results)
+            if dependency_issue:
+                if status == "ready":
+                    status = "dependency_issue"
+                issue = f"{issue}; {dependency_issue}" if issue else dependency_issue
+        item: dict[str, Any] = {
+            "name": name,
+            "version": str(entry.get("version") or ""),
+            "enabled": bool(entry.get("enabled", True)),
+            "commands": list(entry.get("commands") or []),
+            "runtime": str(entry.get("runtime") or "executable"),
+            "status": status,
+            "entrypoint": str(ep),
+        }
+        if issue:
+            item["issue"] = issue
+        if dependency_results:
+            item["external_dependencies"] = dependency_results
+        items.append(item)
     # Also surface standalone PATH executables (e.g. corral-mytool), excluding reserved built-ins.
     path_plugins: list[dict[str, str]] = []
     seen_path_cmds: set[str] = set()
@@ -1223,6 +1760,16 @@ def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
         "plugins": items,
         "path_plugins": path_plugins,
     }
+
+
+def _load_installed_spec(p_root: Path, name: str) -> dict[str, Any] | None:
+    """Re-read one installed manifest after a repair replaced its directory."""
+    plugin_dir = p_root / name
+    try:
+        raw = _read_json(plugin_dir / "plugin.json")
+        return validate_manifest(raw, plugin_dir, require_entrypoint=False)
+    except (OSError, ValueError, PluginError):
+        return None
 
 
 def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict[str, Any]:
@@ -1261,9 +1808,24 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
             official = src.get("official_name")
             src_path = src.get("path")
             if official in OFFICIAL_PLUGINS or (src_path and Path(str(src_path)).is_dir()):
-                upgrade_plugin(name, sync_skills=False, root=p_root)
+                try:
+                    upgrade_plugin(name, sync_skills=False, root=p_root)
+                except PluginError as exc:
+                    issue = f"{issue}; repair failed: {exc.message}"
+                else:
+                    repaired.append(name)
+                    refreshed = _load_installed_spec(p_root, name)
+                    if refreshed is not None:
+                        spec = refreshed
+                    issue = None
+        dependency_results: list[dict[str, Any]] = []
+        if spec.get("external_dependencies"):
+            dependency_results = plugin_dependency_status(spec, repair=fix)
+            if fix and any(result.get("repaired") for result in dependency_results):
                 repaired.append(name)
-                issue = None
+            dependency_issue = _dependency_issue_summary(dependency_results)
+            if dependency_issue:
+                issue = f"{issue}; {dependency_issue}" if issue else dependency_issue
         skill_sync_info: dict[str, Any] | None = None
         if spec.get("skills_dir"):
             if fix and issue is None:
@@ -1274,6 +1836,8 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
             else:
                 skill_sync_info = plugin_skills_status(name, spec["skills_dir"])
         check_entry: dict[str, Any] = {"name": name, "ok": issue is None, "issue": issue}
+        if dependency_results:
+            check_entry["external_dependencies"] = dependency_results
         if skill_sync_info is not None:
             check_entry["skill_sync"] = skill_sync_info
         checks.append(check_entry)
@@ -1288,7 +1852,7 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
         "plugins_dir": str(p_root),
         "index_exists": index_exists,
         "index_rebuilt": index_rebuilt,
-        "repaired": repaired,
+        "repaired": list(dict.fromkeys(repaired)),
         "checks": checks,
     }
 
@@ -1318,6 +1882,7 @@ def ensure_default_official_plugins(
     *,
     root: Path | str | None = None,
     sync_skills: bool = True,
+    ensure_dependencies: bool = True,
 ) -> dict[str, Any]:
     """Seed and enable all bundled official plugins once on first setup.
 
@@ -1342,6 +1907,23 @@ def ensure_default_official_plugins(
     skipped_seeded: list[str] = []
     errors: list[dict[str, str]] = []
     changed = False
+    upgraded: list[str] = []
+
+    # Hosts upgraded from an older Corral keep their installed official plugin
+    # code; bring enabled stale installs up to the bundled contract before the
+    # first-use path has to. Disabled installs are left exactly as the user set.
+    for name, installed_entry in sorted(existing_manifests.items()):
+        outcome = _auto_upgrade_official_plugin(
+            name, installed_entry, root=p_root, sync_skills=sync_skills
+        )
+        if outcome is None:
+            continue
+        if outcome.get("error"):
+            errors.append({"name": name, "error": str(outcome["error"])})
+            continue
+        upgraded.append(name)
+        if ensure_dependencies and isinstance(outcome.get("entry"), dict):
+            ensure_plugin_dependencies(outcome["entry"])
 
     for name in sorted(OFFICIAL_PLUGINS):
         if name in seeded:
@@ -1357,7 +1939,7 @@ def ensure_default_official_plugins(
             errors.append({"name": name, "error": f"Bundled source for official plugin {name!r} not found."})
             continue
         try:
-            install_plugin(name, root=p_root, sync_skills=sync_skills)
+            install_plugin(name, root=p_root, sync_skills=sync_skills, ensure_dependencies=ensure_dependencies)
             installed_now.append(name)
             seeded.add(name)
             changed = True
@@ -1377,6 +1959,7 @@ def ensure_default_official_plugins(
     return {
         "plugins_dir": str(p_root),
         "installed": installed_now,
+        "upgraded": upgraded,
         "already_present": already_present,
         "skipped_previously_seeded": skipped_seeded,
         "errors": errors,

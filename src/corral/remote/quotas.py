@@ -4,37 +4,24 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import shutil
 import subprocess
 import threading
 import time
 from collections.abc import Callable
-from pathlib import Path
 
+from corral.external_dependencies import check_dependency, ensure_dependency
 from corral.remote import protocol
 
 _POLL_INTERVAL_SECONDS = 15.0
 _FAST_TTL_SECONDS = 2.0
 _REFRESH_COOLDOWN_SECONDS = 15.0
 _DEFAULT_TIMEOUT_SECONDS = 25.0
-_CANDIDATE_BINS = (
-    Path.home() / ".local" / "bin" / "subswap",
-    Path("/opt/homebrew/bin/subswap"),
-    Path("/usr/local/bin/subswap"),
-    Path.home() / ".cargo" / "bin" / "subswap",
-)
 
 
 def find_subswap_binary() -> str | None:
-    """Locate an executable `subswap` CLI binary without shell startup overhead."""
-    resolved = shutil.which("subswap")
-    if resolved and os.access(resolved, os.X_OK):
-        return resolved
-    for candidate in _CANDIDATE_BINS:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    """Resolve the locally verified executable, including a managed repair."""
+    result = check_dependency("subswap")
+    return str(result["path"]) if result.get("ok") and result.get("path") else None
 
 
 def _is_unknown_refresh_flag(stderr: str) -> bool:
@@ -61,17 +48,28 @@ def fetch_subswap_quotas(
 ) -> dict:
     """Execute `subswap status --json --no-metrics [--refresh]` cleanly.
 
-    Never performs swap/write mutations. Older CLIs that reject `--refresh`
-    fall back once to plain `status --json --no-metrics`.
+    Account data is read-only. An incompatible dependency is repaired only
+    on the background refresh path; the fast path returns a pending snapshot.
+    Older CLIs that reject `--refresh` fall back once to cached status.
     """
     binary = find_subswap_binary()
     if binary is None:
-        return {
-            "available": False,
-            "reason": "subswap_not_installed",
-            "error": "subswap CLI is not installed on this host.",
-            "fetched_at": time.time(),
-        }
+        if not refresh:
+            return {
+                "available": False,
+                "pending": True,
+                "reason": "dependency_repairing",
+                "fetched_at": time.time(),
+            }
+        result = ensure_dependency("subswap")
+        binary = str(result["path"]) if result.get("ok") and result.get("path") else None
+        if binary is None:
+            return {
+                "available": False,
+                "reason": "error",
+                "error": str(result.get("issue") or "Unable to automatically update subswap."),
+                "fetched_at": time.time(),
+            }
 
     args = [binary, "status", "--json", "--no-metrics"]
     if refresh:
@@ -189,11 +187,14 @@ class QuotaHub:
         self._last_fast_at: float = 0.0
         self._last_refresh_at: float = 0.0
         self._inflight: dict[bool, _InflightCall] = {}
+        self._background_refresh_running = False
 
     def fast_snapshot(self) -> dict:
         """Return a fresh-enough cached payload in 0 ms, else do a fast local `subswap status` read."""
         now = time.monotonic()
         with self._lock:
+            if self._background_refresh_running and self._last_payload is not None:
+                return copy.deepcopy(self._last_payload)
             if (
                 self._last_payload is not None
                 and bool(self._last_payload.get("available"))
@@ -201,7 +202,10 @@ class QuotaHub:
                 and (now - self._last_fast_at) < self._fast_ttl
             ):
                 return copy.deepcopy(self._last_payload)
-        return self.snapshot(refresh=False)
+        payload = self.snapshot(refresh=False)
+        if payload.get("pending"):
+            self.trigger_background_refresh(prev_payload=payload)
+        return payload
 
     def snapshot(self, *, refresh: bool = False) -> dict:
         """Return the current quota payload, coalescing concurrent runs."""
@@ -273,25 +277,36 @@ class QuotaHub:
         return self.fast_snapshot()
 
     def trigger_background_refresh(self, *, prev_payload: dict | None = None) -> None:
-        """Run a coalesced live `--refresh` off-thread and push CH_QUOTAS when state changes."""
+        """Run one live refresh off-thread and push CH_QUOTAS when state changes."""
         prev_sig = _payload_signature(prev_payload) if prev_payload is not None else None
+        with self._lock:
+            if self._stop or self._background_refresh_running:
+                return
+            self._background_refresh_running = True
 
         def _run() -> None:
             try:
                 payload = self.snapshot(refresh=True)
+                if self._stop:
+                    return
+                sig = _payload_signature(payload)
+                if (prev_sig is None or sig != prev_sig) and self._on_event is not None:
+                    self._on_event(protocol.CH_QUOTAS, payload)
             except Exception:
                 return
-            if self._stop:
-                return
-            sig = _payload_signature(payload)
-            if (prev_sig is None or sig != prev_sig) and self._on_event is not None:
-                self._on_event(protocol.CH_QUOTAS, payload)
+            finally:
+                with self._lock:
+                    self._background_refresh_running = False
 
-        threading.Thread(
-            target=_run,
-            daemon=True,
-            name="corral-quota-refresh",
-        ).start()
+        try:
+            threading.Thread(
+                target=_run,
+                daemon=True,
+                name="corral-quota-refresh",
+            ).start()
+        except RuntimeError:
+            with self._lock:
+                self._background_refresh_running = False
 
     def unwatch(self) -> None:
         """Release a quota watcher; stops polling once watcher count reaches zero."""
@@ -335,6 +350,9 @@ class QuotaHub:
             except Exception:
                 continue
 
+            if payload.get("pending"):
+                self.trigger_background_refresh(prev_payload=payload)
+                continue
             sig = _payload_signature(payload)
             if sig != prev_sig and self._on_event is not None:
                 self._on_event(protocol.CH_QUOTAS, payload)

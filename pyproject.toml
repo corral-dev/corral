@@ -39,6 +39,7 @@ classifiers = [
 dependencies = [
   "textual>=8.0",
   "websockets>=13",
+  "tomli>=2.0.1; python_version < '3.11'",
   # Until SessKit is on PyPI, pip/git users install sesskit from GitHub; Homebrew
   # vendors it as a formula resource so offline brew installs still work.
   "sesskit>=0.3.17",

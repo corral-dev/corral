@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,9 @@ _FALLBACK_PATHS = (
 
 
 def _find_subswap() -> str | None:
+    selected = os.environ.get("CORRAL_DEPENDENCY_SUBSWAP")
+    if selected:
+        return selected if os.path.isfile(selected) and os.access(selected, os.X_OK) else None
     found = shutil.which("subswap")
     if found:
         return found
@@ -42,15 +46,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", dest="json_mode", help="Emit JSON envelope")
     args = parser.parse_args(args_in)
 
-    binary = _find_subswap()
+    dependency_error = os.environ.get("CORRAL_DEPENDENCY_SUBSWAP_ERROR")
+    binary = None if dependency_error else _find_subswap()
     if not binary:
         payload = {
             "ok": False,
             "data": None,
             "error": {
-                "code": "subswap_not_installed",
-                "message": "subswap CLI is not installed on this host.",
-                "hint": "Install with: brew install x0c/tap/subswap",
+                "code": "subswap_unavailable" if dependency_error else "subswap_not_installed",
+                "message": dependency_error or "A usable subswap CLI is not available on this host.",
+                "hint": "Corral will retry the automatic dependency repair when quotas are requested again.",
             },
             "meta": {"version": 1},
         }
@@ -60,15 +65,24 @@ def main(argv: list[str] | None = None) -> int:
     cmd = [binary, "status", "--json", "--no-metrics"]
     if args.refresh:
         cmd.append("--refresh")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-    if proc.returncode != 0 and args.refresh:
-        proc = subprocess.run(
-            [binary, "status", "--json", "--no-metrics"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        if proc.returncode != 0 and args.refresh:
+            proc = subprocess.run(
+                [binary, "status", "--json", "--no-metrics"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({
+            "ok": False,
+            "data": None,
+            "error": {"code": "subswap_error", "message": f"Unable to run subswap: {exc}"},
+            "meta": {"version": 1},
+        }, ensure_ascii=False, indent=2))
+        return 1
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or f"subswap exited with status {proc.returncode}").strip()
         print(
@@ -102,7 +116,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    print(json.dumps({"ok": True, "data": snapshot, "error": None, "meta": {"version": 1}}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {"ok": True, "data": snapshot, "error": None, "meta": {"version": 1}},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

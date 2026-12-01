@@ -675,7 +675,7 @@ a non-exhausting `side_effect` callable rather than a padded list.
 **推送 / 发版门禁 + 矩阵 fail-fast（2026-08-07）**：单靠文档不够——Agent 仍可能漏跑验证就推。落地三道：
 
 1. **`.githooks/pre-push`**（`bash scripts/install-git-hooks.sh` 装到 Git 实际会执行的 hooks 目录）：日常推送只跑 `ci-test.py --lint-only`；提交说明以 `release:` 开头或推 `v*` 标签时需要完整检查。应急跳过：`CORRAL_SKIP_PUSH_GATE=1` 或 `git push --no-verify`（应极少用）。
-   - **复用完整套件结果须同时匹配源码和环境指纹**：完整检查成功后，`.git/corral-ci-stamp` 同时记录产品代码指纹（`src/`、`tests/`、`scripts/`、`.githooks/`、`rust/` 及版本文件含 `uv.lock`）与环境指纹（`uv.lock` 字节 + checkout `.venv` 解释器版本与已装分发集合）。推送门禁和 `publish-release.sh` 只有在两者都匹配时才复用结果；改过相关源码、锁或环境之后必须重跑。**禁止**把「跑快点」修成跳过界面/终端集成或只跑改过的文件；也不要指望 Agent 每次记得设 `CORRAL_SKIP_*`。
+   - **复用完整套件结果须同时匹配源码和环境指纹**：完整检查成功后，`.git/corral-ci-stamp` 同时记录产品代码指纹（`src/`、`plugins/`、`tests/`、`scripts/`、`.githooks/`、`rust/` 及版本文件含 `uv.lock`；排除生成目录）与环境指纹（`uv.lock` 字节 + checkout `.venv` 解释器版本与已装分发集合）。推送门禁和 `publish-release.sh` 只有在两者都匹配时才复用结果；改过相关源码、锁或环境之后必须重跑。**禁止**把「跑快点」修成跳过界面/终端集成或只跑改过的文件；也不要指望 Agent 每次记得设 `CORRAL_SKIP_*`。
    - **共享 `core.hooksPath`（如 `~/.git-hooks`）**：Git 会忽略各仓 `.git/hooks`。安装脚本必须在共享目录写**合并分发器**：先跑全局 leakgate 泄漏门禁，再仅当当前仓有可执行的 `.githooks/pre-push` 时转调——禁止写成「只转调 Corral」的旧分发器（会盖掉本机所有仓库的密钥扫描），也禁止把本仓专用脚本直接盖到全局 hooks（否则别的仓库推送也会跑 corral 检查）。若目标已是指向本仓脚本的软链，**先 `rm` 再写分发器**；`cat >` 会顺着软链把真脚本盖掉（已踩过一次）。
    - **判定「是否全量门禁」**：只看「相对远端尚未推送」的提交（`git log … --not --remotes`）。新分支首次推送若用裸 `git log $sha`，会扫到历史上任意 `release:` 提交，误跑全量——不要改回。
 2. **`publish-release.sh` 开头**使用同一枚戳；戳无效或推送钩子被绕过时仍须完整检查，挡住「把配方指到未验证版本」。发布门禁没有跳过开关；修正环境后直接重跑。源码与环境指纹须同时匹配才能跳过全套。成功后还跑 `scripts/verify_clean_install.py`（临时 venv + 固定 SessKit Release + 本树安装），证明陌生机器不靠本机 editable SessKit 也能装上；`CORRAL_SKIP_CLEAN_INSTALL=1` 仅应急。

@@ -6,9 +6,9 @@ import os
 import subprocess
 from pathlib import Path
 
-FINGERPRINT_DIRS = ("src", "tests", "scripts", ".githooks", "rust")
+FINGERPRINT_DIRS = ("src", "plugins", "tests", "scripts", ".githooks", "rust")
 FINGERPRINT_FILES = ("pyproject.toml", "Cargo.toml", "Cargo.lock", "uv.lock")
-_SKIP_DIR_NAMES = {"__pycache__", "target", ".egg-info"}
+_SKIP_DIR_NAMES = {"__pycache__", "target", "build", "dist", ".venv", ".pytest_cache", ".ruff_cache"}
 _SKIP_SUFFIXES = {".pyc", ".so", ".dylib"}
 _ENV_FINGERPRINT_PROBE = (
     "import importlib.metadata, sys;",
@@ -47,7 +47,7 @@ def worktree_fingerprint(root: Path) -> str:
         for path in base.rglob("*"):
             if not path.is_file():
                 continue
-            if any(part in _SKIP_DIR_NAMES for part in path.parts):
+            if any(part in _SKIP_DIR_NAMES or part.endswith(".egg-info") for part in path.parts):
                 continue
             if path.suffix in _SKIP_SUFFIXES:
                 continue

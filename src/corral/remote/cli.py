@@ -28,6 +28,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 
@@ -251,12 +252,33 @@ def _print_on_status(state: remote_config.RemoteState, pid: int | None) -> None:
         print(t("remote.on.pair_hint"))
 
 
+def _start_plugin_dependency_recovery() -> None:
+    """Repair enabled plugin dependencies without delaying the remote service."""
+    def recover() -> None:
+        try:
+            from corral import plugins
+
+            entries = plugins.load_index().get("plugins") or {}
+            for entry in entries.values():
+                if isinstance(entry, dict) and entry.get("enabled", True):
+                    plugins.ensure_plugin_dependencies(entry)
+        except Exception:
+            # The normal plugin/quotas path retries and reports persistent failures.
+            return
+
+    try:
+        threading.Thread(target=recover, daemon=True, name="corral-plugin-dependencies").start()
+    except RuntimeError:
+        pass
+
+
 def _run_daemon_foreground(state: remote_config.RemoteState) -> int:
     from corral import observe, plugins
     from corral.remote.daemon import RemoteDaemon
 
     try:
-        plugins.ensure_default_official_plugins(sync_skills=True)
+        plugins.ensure_default_official_plugins(sync_skills=True, ensure_dependencies=False)
+        _start_plugin_dependency_recovery()
     except Exception:
         pass
 
