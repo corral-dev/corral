@@ -4753,19 +4753,113 @@ class MainScreenNavigationTests(unittest.IsolatedAsyncioTestCase):
             filters.set_selected("project", {"/tmp/alpha"})
             await pilot.pause()
             self.assertEqual({s["id"] for s in view.visible_sessions()}, {"f0", "f2"})
-            self.assertEqual(str(filters.query_one("#project-filter", Button).label), "alpha ▾")
+            # Selected & collapsed: right side flips from dropdown arrow to × clear button.
+            self.assertEqual(str(filters.query_one("#project-filter", Button).label), "alpha")
+            self.assertTrue(filters.query_one("#project-filter-clear").display)
+            self.assertFalse(filters.query_one("#agent-filter-clear").display)
+            self.assertEqual(area.ordered_session_keys(), before)
+            # Clicking × cancels just that dimension immediately without stealing focus.
+            await pilot.click("#project-filter-clear")
+            await pilot.pause()
+            self.assertEqual(filters.nav.project_filters, set())
+            self.assertEqual(str(filters.query_one("#project-filter", Button).label), "Project: All ▾")
+            self.assertFalse(filters.query_one("#project-filter-clear").display)
+            # Re-select project and verify independent per-dimension clearing and modal reopen.
+            filters.set_selected("project", {"/tmp/alpha"})
+            await pilot.pause()
+            self.assertEqual(str(filters.query_one("#project-filter", Button).label), "alpha")
             self.assertEqual(area.ordered_session_keys(), before)
             # A zero-result text intersection keeps the filter row usable.
             app.screen.query_one("#project-search", Input).value = "absent-project"
             await pilot.pause()
             self.assertEqual(view.visible_sessions(), [])
             self.assertTrue(filters.query_one("#project-filter", Button).display)
+            self.assertTrue(filters.query_one("#project-filter-clear").display)
             app.screen.nav.runtime_filters = {"codex"}
             await app.screen._reveal_session("claude:f0")
             await pilot.pause()
             self.assertEqual(app.screen.nav.runtime_filters, set())
             self.assertEqual(app.screen.nav.project_filters, {"/tmp/alpha"})
             self.assertIn("f0", {s["id"] for s in view.visible_sessions()})
+
+    async def test_filter_chip_clear_button_toggles_across_dropdown_collapse_and_click(self) -> None:
+        from textual.widgets import Button, SelectionList
+
+        from corral.ui.quick_filters import FilterPickerModal, QuickFilters, _ChipClear
+
+        sessions = [_claude_session(f"c{i}", time.time() - i) for i in range(3)]
+        for session, path in zip(sessions, ["/tmp/one", "/tmp/two", "/tmp/one"], strict=True):
+            session["cwd"] = path
+        codex = mock.Mock()
+        codex.id, codex.display_name = "codex", "Codex"
+        codex.scan_sessions.return_value = [dict(sessions[1], source="codex", id="cx1")]
+        codex.load_conversation.return_value = []
+        store, _ = _make_store(sessions, extra_runtimes=(codex,))
+        app = CorralApp(store, embed_ok=False)
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause(delay=0.3)
+            filters = app.screen.query_one(QuickFilters)
+            agent = filters.query_one("#agent-filter", Button)
+            agent_clear = filters.query_one("#agent-filter-clear", _ChipClear)
+            project = filters.query_one("#project-filter", Button)
+            project_clear = filters.query_one("#project-filter-clear", _ChipClear)
+            list_view = app.screen.query_one(SessionListView)
+            list_view.focus()
+            await pilot.pause()
+
+            # Initially unfiltered: dropdown arrow on both, no × clear button.
+            self.assertFalse(agent_clear.display)
+            self.assertFalse(project_clear.display)
+            self.assertTrue(str(agent.label).endswith("▾"))
+            self.assertTrue(str(project.label).endswith("▾"))
+
+            # Open agent picker, choose Codex -> while dropdown open, chip keeps ▾.
+            await pilot.click("#agent-filter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, FilterPickerModal)
+            app.screen.query_one(SelectionList).select("codex")
+            await pilot.pause()
+            self.assertEqual(str(agent.label), "Agent: Codex ▾")
+            self.assertFalse(agent_clear.display)
+
+            # Collapse dropdown via Done -> right side flips to × clear button.
+            await pilot.click("#picker-done")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, FilterPickerModal)
+            self.assertEqual(str(agent.label), "Agent: Codex")
+            self.assertTrue(agent_clear.display)
+            self.assertEqual(agent_clear.region.x, agent.region.right)
+
+            # Clicking chip body reopens picker (shows ▾ while open); Escape collapses back to ×.
+            await pilot.click("#agent-filter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, FilterPickerModal)
+            self.assertEqual(str(agent.label), "Agent: Codex ▾")
+            self.assertFalse(agent_clear.display)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertTrue(agent_clear.display)
+
+            # Keep project filter active while clearing agent via × -> only agent clears.
+            filters.set_selected("project", {"/tmp/one"})
+            await pilot.pause()
+            self.assertTrue(project_clear.display)
+            focused_before = app.screen.focused
+            await pilot.click("#agent-filter-clear")
+            await pilot.pause()
+            self.assertEqual(filters.nav.runtime_filters, set())
+            self.assertEqual(filters.nav.project_filters, {"/tmp/one"})
+            self.assertFalse(agent_clear.display)
+            self.assertTrue(str(agent.label).endswith("▾"))
+            self.assertTrue(project_clear.display)
+            self.assertIs(app.screen.focused, focused_before)
+
+            # Clearing project via × restores all sessions.
+            await pilot.click("#project-filter-clear")
+            await pilot.pause()
+            self.assertEqual(filters.nav.project_filters, set())
+            self.assertFalse(project_clear.display)
+            self.assertTrue(str(project.label).endswith("▾"))
 
     async def test_filter_row_is_one_neutral_row_that_truncates_values(self) -> None:
         from textual.widgets import Button
@@ -6858,7 +6952,7 @@ class FooterVersionTests(unittest.IsolatedAsyncioTestCase):
             brand = footer.query_one("#footer-brand", _FooterBrand)
             version = footer.query_one("#footer-version", Label)
             self.assertEqual(str(brand.content), BRAND_LABEL)
-            self.assertEqual(BRAND_LABEL, "corral-dev/corral")
+            self.assertEqual(BRAND_LABEL, "corral-dev/corral-tui")
             self.assertEqual(str(version.content), f"v{corral.__version__}")
             self.assertFalse(brand.can_focus)
             right = footer.query_one("#footer-right")

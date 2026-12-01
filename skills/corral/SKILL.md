@@ -16,7 +16,7 @@ description: Search and read local coding-agent session history, or delegate tas
 Invoke `corral ...` directly — **do not** pre-probe `command -v corral`, `--version`, or `describe` before normal queries, and do not repeat `CORRAL="$(command -v corral)"` in every shell call. Only install or upgrade if `corral` is missing or reports an unsupported subcommand:
 
 - macOS: `brew install x0c/tap/corral` (upgrade: `brew upgrade x0c/tap/corral`; plain `brew install corral` is another project)
-- macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/corral-dev/corral/main/install.sh | bash`
+- macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash`
 
 If an error includes `error.next_commands` with an absolute path, run that command verbatim.
 

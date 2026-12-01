@@ -227,7 +227,7 @@ class InstallSpecTests(unittest.TestCase):
         with self._urlopen(self._release_payload(["corral-0.21.0.tar.gz"])):
             self.assertEqual(
                 updater.install_spec("0.21.0"),
-                "git+https://github.com/corral-dev/corral.git@v0.21.0",
+                "git+https://github.com/corral-dev/corral-tui.git@v0.21.0",
             )
 
     def test_network_failure_falls_back_to_source(self) -> None:
@@ -237,7 +237,7 @@ class InstallSpecTests(unittest.TestCase):
         ):
             self.assertEqual(
                 updater.install_spec("0.21.0"),
-                "git+https://github.com/corral-dev/corral.git@v0.21.0",
+                "git+https://github.com/corral-dev/corral-tui.git@v0.21.0",
             )
 
 
@@ -498,7 +498,7 @@ class RunUpdateTests(unittest.TestCase):
 class PrepareStageTests(unittest.TestCase):
     """prepare_stage：pip/pipx 预下载 wheel，失败一律 None 且不抛异常."""
 
-    _URL = "https://github.com/corral-dev/corral/releases/download/v0.21.0/corral-0.21.0-cp310-abi3-macosx_11_0-universal2.whl"
+    _URL = "https://github.com/corral-dev/corral-tui/releases/download/v0.21.0/corral-0.21.0-cp310-abi3-macosx_11_0-universal2.whl"
 
     def _urlopen_with(self, payload: bytes, content_length: str | None = None):
         class _Resp:
@@ -551,7 +551,7 @@ class PrepareStageTests(unittest.TestCase):
     def test_source_fallback_is_not_staged(self) -> None:
         with mock.patch.object(
             updater, "install_spec",
-            return_value="git+https://github.com/corral-dev/corral.git@v0.21.0",
+            return_value="git+https://github.com/corral-dev/corral-tui.git@v0.21.0",
         ), mock.patch.object(
             updater.urllib.request, "urlopen",
             side_effect=AssertionError("must not download source"),
@@ -710,7 +710,7 @@ class CliUpdateTests(unittest.TestCase):
     def test_dev_channel_prints_manual_hint_and_exits_nonzero(self) -> None:
         code, out = self._capture(patches={"detect_channel": lambda: "dev"})
         self.assertEqual(code, 1)
-        self.assertIn("corral-dev/corral", out)
+        self.assertIn("corral-dev/corral-tui", out)
 
     def test_network_failure_prints_check_failed_and_exits_nonzero(self) -> None:
         code, out = self._capture(patches={

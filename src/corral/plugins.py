@@ -92,19 +92,19 @@ OFFICIAL_PLUGINS: dict[str, dict[str, Any]] = {
         "commands": ("workflow", "wf"),
         "description": "Multi-stage Python workflow orchestration, capability routing, and playbooks.",
         "repo_subdir": "plugins/workflow",
-        "default_repo": "corral-dev/corral",
+        "default_repo": "corral-dev/corral-tui",
     },
     "a2a": {
         "commands": ("a2a", "send"),
         "description": "Agent-to-agent peer messaging, capacity guards, kill-switch, and audit controls.",
         "repo_subdir": "plugins/a2a",
-        "default_repo": "corral-dev/corral",
+        "default_repo": "corral-dev/corral-tui",
     },
     "subswap": {
         "commands": ("quotas",),
         "description": "Read-only Subswap quota monitoring for Mac, iPhone, and CLI.",
         "repo_subdir": "plugins/subswap",
-        "default_repo": "corral-dev/corral",
+        "default_repo": "corral-dev/corral-tui",
     },
 }
 

@@ -379,7 +379,7 @@ class ExternalDependencyTest(unittest.TestCase):
         self.assertIsNone(result["issue"])
         target = self._managed_binary()
         self.assertEqual(result["path"], str(target))
-        self.assertTrue(os.access(target, stat.S_IXUSR))
+        self.assertTrue(os.access(target, os.X_OK))
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
         self.assertEqual(target.read_text(encoding="utf-8"), _fake_binary())
         self.assertFalse(self._user_binary().parent.exists())

@@ -32,7 +32,7 @@ SQLite 数据库（`~/.local/share/opencode/opencode.db`，只读打开）下的
 
 仅当 `corral` 不在 PATH、报错缺少预期参数，或明确处于 `Corral` 源码开发排查多副本冲突时，再做定位/安装/诊断（用户要这个能力即已授权用户目录安装；`sudo`/系统目录/覆盖已装版本仍需显式授权）：
 
-- 可信源：`github.com/corral-dev/corral`（`corral` 不在 PyPI，无 `pipx install corral`）。安装渠道三选一：`brew install x0c/tap/corral`、`curl -fsSL https://raw.githubusercontent.com/corral-dev/corral/main/install.sh | bash`、源码树内 `bash cli/scripts/dev-install.sh`（editable，供开发）。
+- 可信源：`github.com/corral-dev/corral-tui`（`corral` 不在 PyPI，无 `pipx install corral`）。安装渠道三选一：`brew install x0c/tap/corral`、`curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash`、源码树内 `bash cli/scripts/dev-install.sh`（editable，供开发）。
 - 仅在刚安装完、或怀疑 PATH 上存在多份旧副本时，用 `corral diagnose` 检查 `package_file` / `install_channel` / `stale_source_warning` 与 `keepalive_server`（`clamped: true` 表示保活 tmux server 被 macOS 限流，需重启一次 server，见 `docs/MAINTAINER_GUIDE.md`「Keepalive server scheduling class」）。
 - 源码树开发测试前用 `python3 scripts/dev_env.py check --repo .` 确认就绪（未就绪时 `prepare`），隔离验收见 [测试环境指南](TEST_ENVIRONMENT_GUIDE.md)。安装/依赖失败应按环境问题处理，不要误判成会话查询结果为空。
 

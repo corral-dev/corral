@@ -28,7 +28,7 @@ from typing import Literal
 
 from corral.legacy_names import cache_dir as product_cache_dir
 
-REPO = "corral-dev/corral"
+REPO = "corral-dev/corral-tui"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 TAG_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/tags/{{tag}}"
 MAC_PUBLIC_REPO = "corral-dev/corral-apple"

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "corral"
-version = "1.0.6"
+version = "1.0.7"
 description = "Corral: terminal session handoff for Claude Code, Codex CLI, OpenCode, Cursor Agent CLI, Pi, and Antigravity."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -80,8 +80,8 @@ sesskit = [
 agent-session-control = { url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl" }
 
 [project.urls]
-Homepage = "https://github.com/corral-dev/corral"
-Issues = "https://github.com/corral-dev/corral/issues"
+Homepage = "https://github.com/corral-dev/corral-tui"
+Issues = "https://github.com/corral-dev/corral-tui/issues"
 
 [project.scripts]
 corral = "corral.bootstrap:main"

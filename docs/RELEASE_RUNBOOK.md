@@ -44,6 +44,9 @@ read only this page. Open another guide only when a phase failure names it.
 ## Commands
 
 Run from the Corral workspace root. Every command prints one compact JSON object.
+`start` launches the release drivers in the background. Run the potentially nine-minute `wait`
+in a background worker with completion/failure notification, never as a blocking foreground tool call;
+continue the same run through publication and verification. Use `status` for a one-shot check.
 
 ```bash
 python3 cli/scripts/release.py plan                    # versions, changes, notes, recommendation

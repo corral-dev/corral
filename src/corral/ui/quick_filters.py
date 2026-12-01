@@ -250,6 +250,48 @@ class FilterChip(Button):
         return Content.assemble(("▐", side), body, ("▌", side))
 
 
+class _ChipClear(Static):
+    """Inline × clear affordance revealed on the right of a chosen collapsed chip.
+
+    Reuses the non-focus-stealing click pattern of ``_FilterClear`` so clicking
+    ``×`` cancels that filter dimension directly without pulling keyboard focus.
+    """
+
+    ALLOW_SELECT = False
+
+    DEFAULT_CSS = """
+    _ChipClear {
+        width: 2;
+        height: 1;
+        padding: 0;
+        margin: 0;
+        content-align: right middle;
+        background: $primary-muted;
+        color: $foreground;
+        text-style: bold;
+        pointer: pointer;
+    }
+    _ChipClear:hover {
+        color: $error;
+        background: $error-darken-3;
+    }
+    """
+
+    def __init__(self, on_clear, **kwargs) -> None:
+        super().__init__(f" {t('filter.clear')}", **kwargs)
+        self._on_clear = on_clear
+        self.display = False
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        event.stop()
+        event.prevent_default()
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        event.prevent_default()
+        self._on_clear()
+
+
 class QuickFilters(Horizontal):
     """Agent/Project pickers and one cycling filter action, plus a blank row."""
 
@@ -266,11 +308,14 @@ class QuickFilters(Horizontal):
         self.store = store
         self.nav = nav
         self._sync_lock = asyncio.Lock()
+        self._open_picker_dimension: str | None = None
 
     def compose(self) -> ComposeResult:
         yield FilterChip("", id="agent-filter", classes="-inline", compact=True)
+        yield _ChipClear(lambda: self.set_selected("agent", set()), id="agent-filter-clear")
         yield Static("", classes="filter-gap")
         yield FilterChip("", id="project-filter", classes="-inline", compact=True)
+        yield _ChipClear(lambda: self.set_selected("project", set()), id="project-filter-clear")
         yield FilterChip(t(self.nav.quick_filter.label_key), id="attention-filter", compact=True)
 
     def on_mount(self) -> None:
@@ -342,16 +387,27 @@ class QuickFilters(Horizontal):
             return chosen[0]
         return t("filter.more_selected", name=chosen[0], count=len(chosen) - 1)
 
-    def _chip_label(self, dimension: str, width: int | None = None) -> Text:
-        """Dimension + value + dropdown arrow, fitting ``width`` exactly.
+    def _is_picker_open(self, dimension: str) -> bool:
+        if self._open_picker_dimension == dimension:
+            return True
+        if self.is_mounted:
+            screen = self.app.screen
+            if isinstance(screen, FilterPickerModal) and screen.dimension == dimension:
+                return True
+        return False
 
-        The arrow must survive truncation: it is the only affordance that says
-        the chip opens a picker. At a tight sidebar the value (and, below the
-        default width, the dimension prefix) gives way first.
+    def _shows_clear_button(self, dimension: str) -> bool:
+        return bool(self.selected(dimension)) and not self._is_picker_open(dimension)
+
+    def _chip_label(self, dimension: str, width: int | None = None) -> Text:
+        """Dimension + value (+ dropdown arrow unless collapsed with selection).
+
+        Unfiltered chips and open dropdowns end with `` ▾``; once selected and
+        collapsed, the adjacent ``_ChipClear`` takes the trailing 2-cell ``×`` slot.
         """
         key = "filter.agent_label" if dimension == "agent" else "filter.project_label"
         prefix = t(key) + t("filter.dimension_sep")
-        suffix = " ▾"
+        suffix = "" if self._shows_clear_button(dimension) else " ▾"
         value = self._value_text(dimension)
         if width is not None:
             budget = max(0, width - text_width(prefix) - text_width(suffix))
@@ -379,6 +435,10 @@ class QuickFilters(Horizontal):
             return
         agent = self.query_one("#agent-filter", FilterChip)
         project = self.query_one("#project-filter", FilterChip)
+        agent_clear = self.query_one("#agent-filter-clear", _ChipClear)
+        project_clear = self.query_one("#project-filter-clear", _ChipClear)
+        agent_clear.display = self._shows_clear_button("agent")
+        project_clear.display = self._shows_clear_button("project")
         agent.label = self._chip_label("agent")
         project.label = self._chip_label("project")
         self._mark(agent, bool(self.nav.runtime_filters))
@@ -397,8 +457,11 @@ class QuickFilters(Horizontal):
         # the longest mode. Agent/Project geometry stays stable across cycling.
         check_width = 5 + max(text_width(t("filter.attention")), text_width(t("filter.active")))
         quick.styles.width = check_width
-        # Gaps: between the two pickers and before the quick-filter button.
-        room = max(2, width - check_width - 2)
+        agent_clear_width = 2 if self._shows_clear_button("agent") else 0
+        project_clear_width = 2 if self._shows_clear_button("project") else 0
+        # Gaps: between the two pickers and before the quick-filter button,
+        # plus any visible trailing × clear slot(s).
+        room = max(2, width - check_width - 2 - agent_clear_width - project_clear_width)
         natural_agent = text_width(str(agent.label))
         natural_project = text_width(str(project.label))
         agent_selected = bool(self.nav.runtime_filters)
@@ -517,4 +580,15 @@ class QuickFilters(Horizontal):
             await self.screen._toggle_attention_filter()
             return
         dimension = "agent" if event.button.id == "agent-filter" else "project"
-        self.app.push_screen(FilterPickerModal(self, dimension, anchor=event.button.region))
+        self._open_picker_dimension = dimension
+        self._sync()
+
+        def _on_dismiss(_result: None) -> None:
+            if self._open_picker_dimension == dimension:
+                self._open_picker_dimension = None
+            self.call_next(self.sync)
+
+        self.app.push_screen(
+            FilterPickerModal(self, dimension, anchor=event.button.region),
+            callback=_on_dismiss,
+        )

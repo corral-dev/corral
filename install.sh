@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 一键安装 corral（无需 Homebrew；适用于未装 Homebrew 的全新 macOS 或 Linux）。
-# 用法：curl -fsSL https://raw.githubusercontent.com/corral-dev/corral/main/install.sh | bash
+# 用法：curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
 set -euo pipefail
 
-REPO="${CORRAL_REPO:-corral-dev/corral}"
+REPO="${CORRAL_REPO:-corral-dev/corral-tui}"
 LOCAL_BIN="${HOME}/.local/bin"
 VENV_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/corral/venv"
 TMUX_VERSION="3.8"

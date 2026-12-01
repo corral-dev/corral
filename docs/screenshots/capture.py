@@ -81,7 +81,7 @@ _DEMO_OSC_REPORT = b"\x1b]11;rgb:f7f7/f8f8/f8f8\x07"
 # 演示会话的时间：按「刚刚 / 快一小时前 / 大半天前」铺开，让侧边栏时间行的
 # 亮度梯度（越新越亮）在截图里能看出来。取相对时间而不是写死时间戳，否则三条
 # 会话永远落在最旧那一档，改动验收时看不出差别。
-_DEMO_AGES = (90.0, 55 * 60.0, 7 * 3600.0)
+_DEMO_AGES = (90.0, 25 * 60.0, 55 * 60.0, 7 * 3600.0)
 
 
 def _demo_store():
@@ -89,19 +89,21 @@ def _demo_store():
 
     now = _time.time()
     demo = [
-        ("claude", "Fix the login race", "Fix the login race", "Serialize cookie updates and add a regression test."),
-        ("cursor", "Export reports to CSV", "Export reports to CSV", "Include headers and quote values containing commas."),
-        ("codex", "Review login changes", "Review the login changes", "Check cancellation, retries, and cookie expiry."),
+        ("claude", "Fix the login race", "Fix the login race", "Serialize cookie updates and add a regression test.", "webapp"),
+        ("antigravity", "Add API rate limiting", "Add API rate limiting", "Limit keys to 100 requests per minute with Retry-After headers.", "api-server"),
+        ("cursor", "Export reports to CSV", "Export reports to CSV", "Include headers and quote values containing commas.", "webapp"),
+        ("codex", "Review login changes", "Review the login changes", "Check cancellation, retries, and cookie expiry.", "webapp"),
     ]
     sessions = []
     conversations = {}
-    for index, (runtime, title, request, reply) in enumerate(demo):
+    for index, (runtime, title, request, reply, project) in enumerate(demo):
         ident = f"demo-{runtime}-1"
+        cwd = f"/work/{project}"
         sessions.append({
             "source": runtime, "id": ident, "short_id": ident,
             "mtime": now - _DEMO_AGES[index], "size_bytes": 4096, "size_kb": 4.0,
             "native_title": title, "fallback_title": title,
-            "cwd": "/work/webapp", "cwd_display": "/work/webapp", "live": False,
+            "cwd": cwd, "cwd_display": cwd, "live": False,
             "path": f"/tmp/{ident}.jsonl", "first_user_msg": request,
             "last_user_msg": "Add a regression test", "last_agent_msg": reply,
         })
@@ -114,6 +116,7 @@ def _demo_store():
     # 截图用稳定「已生成」标题，避免转圈兜底文案进 README
     demo_titles = {
         "claude:demo-claude-1": "Fix the login race",
+        "antigravity:demo-antigravity-1": "Add API rate limiting",
         "cursor:demo-cursor-1": "Export reports to CSV",
         "codex:demo-codex-1": "Review login changes",
     }
@@ -123,7 +126,12 @@ def _demo_store():
     from corral.runtime import RuntimeRegistry
 
     runtimes = []
-    for rid, name in (("claude", "Claude"), ("cursor", "Cursor"), ("codex", "Codex")):
+    for rid, name in (
+        ("claude", "Claude"),
+        ("antigravity", "Antigravity"),
+        ("cursor", "Cursor"),
+        ("codex", "Codex"),
+    ):
         rt = mock.Mock()
         rt.id = rid
         rt.display_name = name
@@ -157,7 +165,8 @@ def _demo_store():
         # 三张卡分别覆盖：黄点等待回答、绿点执行中、红点新结果。
         attention_kinds = {
             "claude:demo-claude-1": "waiting",
-            "cursor:demo-cursor-1": "working",
+            "antigravity:demo-antigravity-1": "working",
+            "cursor:demo-cursor-1": "unread",
             "codex:demo-codex-1": "unread",
         }
         for session in sessions_now:
@@ -379,6 +388,12 @@ def _prepare_svg(svg_text: str) -> str:
     svg_text = re.sub(r"@font-face\s*\{.*?\}", "", svg_text, flags=re.S)
     font = _screenshot_font()
     svg_text = svg_text.replace("Fira Code", font)
+    # Hack Nerd Font lacks U+2715 (✕); force Menlo on close-icon text nodes so Cairo avoids tofu.
+    svg_text = re.sub(
+        r"<text([^>]*)>(✕|&#10005;)</text>",
+        r'<text style="font-family: Menlo"\1>\2</text>',
+        svg_text,
+    )
     svg_text = _embed_fruit_emoji(svg_text)
     _assert_no_fruit_text_nodes(svg_text)
     return svg_text

@@ -6,15 +6,21 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
-## Unreleased
+## 1.0.7
 
 ### English
 
-- Fix official workflow-plugin installation and command discovery on Python 3.10.
+- Fix official workflow-plugin installation and command discovery on Python 3.10, and recover plugin dependencies reliably.
+- Improve remote host self-healing under load and retire stalled remote sends when write-buffer progress stops.
+- Show a clickable `×` clear button on collapsed `Agent:` / `Project:` quick-filter chips when selections are active.
+- Point the CLI repository URLs to `corral-dev/corral-tui` (keeping the `corral` command and `x0c/tap/corral` formula intact) and refresh README captures.
 
 ### 简体中文
 
-- 修复 Python 3.10 环境下官方工作流插件无法安装和识别命令的问题。
+- 修复 Python 3.10 环境下官方工作流插件的安装与命令发现，并增强自动依赖恢复可靠性。
+- 优化高负载下远程主机通道自愈能力，并在写缓冲停滞时及时回收卡死的远程发送连接。
+- 会话列表 `Agent:` / `Project:` 快筛在存在已选项且下拉折叠收起时，右侧显示可直接点击清除的 `×` 按钮。
+- 同步将 GitHub 仓库地址迁至 `corral-dev/corral-tui`（保留 `corral` 命令与 `x0c/tap/corral` 配方名不变），并更新 README 截图与文案。
 
 ## 1.0.6
 
