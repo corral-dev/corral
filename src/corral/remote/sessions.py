@@ -63,6 +63,8 @@ _TITLE_POLL_SLICE = 15.0
 _STATE_TICK = 1.0
 # List managed tmux panes every N ticks: adopt new TUI panes, drop vanished ones.
 _STATE_HOSTS_EVERY_TICKS = 2
+_WORKER_RETRY_SECONDS = 1.0
+_WORKER_RETRY_MAX_SECONDS = 30.0
 # After a new session history file appears, follow shared-index publishes this
 # long (the scan worker parses it on its next pass) with this minimum gap.
 _ARRIVAL_FOLLOW_SECONDS = 20.0
@@ -856,6 +858,7 @@ class SessionHub:
         self._loading_done = threading.Event()
         self._loading_done.set()
         self._threads: list[threading.Thread] = []
+        self._state_thread: threading.Thread | None = None
         self._last_attention: dict[str, str] = {}
         self._attention_hook = None  # 由推送层注入：(session, 旧状态, 新状态)
         self._media = None  # media.PreviewService, created on first image request
@@ -936,9 +939,58 @@ class SessionHub:
                 return
             self._loops_started = True
         for target in (self._refresh_loop, self._screen_loop, self._conversation_loop, self._search_loop):
-            thread = threading.Thread(target=target, daemon=True, name=f"remote-{target.__name__}")
+            thread = threading.Thread(
+                target=lambda target=target: self._supervise_worker(target),
+                daemon=True,
+                name=f"remote-{target.__name__}",
+            )
             thread.start()
             self._threads.append(thread)
+
+    def _supervise_worker(self, target) -> None:
+        """Retry a failed worker without replacing the host or its connections."""
+        from corral import observe
+
+        delay = _WORKER_RETRY_SECONDS
+        name = getattr(target, "__name__", type(target).__name__)
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                target()
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    observe.log_exception(f"remote.{name}", exc)
+                if name == "_state_loop":
+                    # A failed detector may have consumed a scan handoff before
+                    # publishing it. Re-publish the current snapshot on retry.
+                    with self._scan_results_lock:
+                        self._scan_changed = True
+                    self._state_wake.set()
+            else:
+                if self._stop.is_set():
+                    return
+                with contextlib.suppress(Exception):
+                    observe.event("remote_worker_exited", worker=name)
+            if time.monotonic() - started >= 60.0:
+                delay = _WORKER_RETRY_SECONDS
+            if self._stop.wait(delay):
+                return
+            delay = min(delay * 2, _WORKER_RETRY_MAX_SECONDS)
+
+    def _ensure_state_worker(self) -> threading.Thread:
+        """Reuse the independent state worker when the refresh loop restarts."""
+        with self._lock:
+            state = self._state_thread
+            if state is not None and state.is_alive():
+                return state
+            state = threading.Thread(
+                target=lambda: self._supervise_worker(self._state_loop),
+                daemon=True,
+                name="remote-state",
+            )
+            self._state_thread = state
+            state.start()
+            return state
 
     def mark_starting(self) -> None:
         """Requests needing session data wait until `start()` finishes its scan."""
@@ -966,6 +1018,9 @@ class SessionHub:
             self._history_watcher = None
         for thread in self._threads:
             thread.join(timeout=1.0)
+        state = self._state_thread
+        if state is not None:
+            state.join(timeout=1.0)
         embed.close_channel()
         self._transcript_cache.close()
 
@@ -1171,8 +1226,7 @@ class SessionHub:
         from corral.history_watch import memory_pressured, pressure_cadence
         from corral.schedprio import demote_background
 
-        state = threading.Thread(target=self._state_loop, daemon=True, name="remote-state")
-        state.start()
+        state = self._ensure_state_worker()
         demote_background()
         try:
             while not self._stop.is_set() and not self._loading_done.wait(0.2):
@@ -1260,7 +1314,8 @@ class SessionHub:
                     self._state_wake.set()
         finally:
             self._state_wake.set()
-            state.join(timeout=5.0)
+            if self._stop.is_set():
+                state.join(timeout=5.0)
 
     def _state_loop(self) -> None:
         """Probe hot sessions and publish every tick, or at once on a submit wake.
@@ -1286,18 +1341,24 @@ class SessionHub:
                 title_keys = self._scan_title_keys
                 self._scan_changed = False
                 self._scan_title_keys = set()
-            self._follow_key_migrations()
-            self._announce_key_migrations()
-            sessions = self.store.all_sessions()
-            self._reconcile_terminal_owners(sessions=sessions)
-            self._detect_attention_changes(sessions=sessions)
-            self._detect_live_changes(sessions=sessions)
-            self._detect_status_changes(sessions=sessions)
-            markers_changed = self._detect_marker_changes(sessions=sessions)
-            if (changed or title_keys or markers_changed) and self._sessions_watchers:
-                self._on_event("sessions", self.list_snapshot())
-            if title_keys:
-                self._emit_title_events(title_keys)
+            try:
+                self._follow_key_migrations()
+                self._announce_key_migrations()
+                sessions = self.store.all_sessions()
+                self._reconcile_terminal_owners(sessions=sessions)
+                self._detect_attention_changes(sessions=sessions)
+                self._detect_live_changes(sessions=sessions)
+                self._detect_status_changes(sessions=sessions)
+                markers_changed = self._detect_marker_changes(sessions=sessions)
+                if (changed or title_keys or markers_changed) and self._sessions_watchers:
+                    self._on_event("sessions", self.list_snapshot())
+                if title_keys:
+                    self._emit_title_events(title_keys)
+            except Exception:
+                with self._scan_results_lock:
+                    self._scan_changed = self._scan_changed or changed
+                    self._scan_title_keys.update(title_keys)
+                raise
 
     def _on_turn_state(self) -> None:
         """A hot session's turn ended or restarted: notify and publish now.

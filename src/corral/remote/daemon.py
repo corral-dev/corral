@@ -26,6 +26,8 @@ from corral.remote.transport.relay import RelayClient
 _RECONCILE_INTERVAL = 2.0
 _LOCAL_HINTS_TTL = 60.0
 _STATUS_HEARTBEAT_INTERVAL = 15.0
+_TRANSPORT_RETRY_SECONDS = 1.0
+_TRANSPORT_RETRY_MAX_SECONDS = 30.0
 # Package managers replace the install over several seconds; restart only after
 # two consecutive replaced readings and a successful import probe of the new one.
 _INSTALL_CHECK_INTERVAL = 10.0
@@ -86,9 +88,9 @@ class RemoteDaemon:
         self.hub.mark_starting()
         tasks = []
         if self.relay is not None:
-            tasks.append(asyncio.create_task(self.relay.run(stop)))
+            tasks.append(asyncio.create_task(self._supervise_transport("relay", self.relay.run, stop)))
         if self.local is not None:
-            tasks.append(asyncio.create_task(self.local.run(stop)))
+            tasks.append(asyncio.create_task(self._supervise_transport("local", self.local.run, stop)))
         if self.mdns is not None:
             # zeroconf 注册是阻塞式（短暂等待冲突探测），放线程里别堵事件循环。
             # 端口此时可能还是 0：MdnsAdvertiser 内部会等 LocalServer listen 完。
@@ -114,6 +116,30 @@ class RemoteDaemon:
             remote_config.clear_pid()
             remote_config.clear_status_snapshot()
             observe.event("remote_stopped")
+
+    async def _supervise_transport(self, name: str, run, stop: asyncio.Event) -> None:
+        """Restart an unexpectedly exited transport while the host is enabled."""
+        delay = _TRANSPORT_RETRY_SECONDS
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                await run(stop)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    observe.log_exception(f"remote.transport.{name}", exc)
+            else:
+                if stop.is_set():
+                    return
+                with contextlib.suppress(Exception):
+                    observe.event("remote_transport_exited", transport=name)
+            if time.monotonic() - started >= 60.0:
+                delay = _TRANSPORT_RETRY_SECONDS
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                delay = min(delay * 2, _TRANSPORT_RETRY_MAX_SECONDS)
 
     async def _reconcile_loop(self, stop: asyncio.Event) -> None:
         """定期把磁盘上的设备清单对到在线连接：unpair 后最多两秒内踢掉。"""

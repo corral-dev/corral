@@ -2881,7 +2881,7 @@ class StartupHydrationTests(unittest.TestCase):
 
         with (
             mock.patch("corral.schedprio.demote_background"),
-            mock.patch.object(hub, "_state_loop", return_value=None),
+            mock.patch.object(hub, "_ensure_state_worker", return_value=mock.Mock()),
             mock.patch.object(hub._stop, "wait", side_effect=fake_wait),
             mock.patch.object(hub.store, "refresh", return_value=False) as refresh_mock,
         ):
@@ -2925,7 +2925,7 @@ class StartupHydrationTests(unittest.TestCase):
             with (
                 mock.patch("corral.schedprio.demote_background"),
                 mock.patch("corral.history_watch.memory_pressured", return_value=False),
-                mock.patch.object(hub, "_state_loop", return_value=None),
+                mock.patch.object(hub, "_ensure_state_worker", return_value=mock.Mock()),
                 mock.patch.object(hub, "_reclaim_inactive_hosts"),
                 mock.patch.object(hub, "_reconcile_hosted_lifecycle"),
                 mock.patch.object(hub, "_retry_failed_resumes"),

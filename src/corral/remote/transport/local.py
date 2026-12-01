@@ -28,6 +28,8 @@ from corral.remote.transport.writer import LaneBudget, LaneWriter
 # Deprecated: 用 `corral.remote.lan.DEFAULT_LOCAL_PORT`；这里只留别名兼容旧 import。
 _DEFAULT_PORT = DEFAULT_LOCAL_PORT
 _MAX_LOCAL_CHANNELS = 8
+_LISTEN_RETRY_SECONDS = 1.0
+_LISTEN_RETRY_MAX_SECONDS = 30.0
 
 
 class LocalServer:
@@ -49,33 +51,41 @@ class LocalServer:
     async def run(self, stop: asyncio.Event) -> None:
         websockets = _websockets()
         port = self.state.local_port or _DEFAULT_PORT
-        try:
-            # origins=[None]：只接受没有 Origin 头的握手（iOS/原生客户端）；
-            # 浏览器跨站一定会带 Origin，会被库直接拒掉。
-            self._server = await websockets.serve(
-                self._handle,
-                "0.0.0.0",
-                port,
-                max_size=8 * 1024 * 1024,
-                ping_interval=20,
-                ping_timeout=60,
-                origins=[None],
-                subprotocols=[protocol.SUBPROTOCOL],
+        retry_delay = _LISTEN_RETRY_SECONDS
+        while not stop.is_set():
+            try:
+                # Only native clients without a browser Origin may connect.
+                self._server = await websockets.serve(
+                    self._handle,
+                    "0.0.0.0",
+                    port,
+                    max_size=8 * 1024 * 1024,
+                    ping_interval=20,
+                    ping_timeout=60,
+                    origins=[None],
+                    subprotocols=[protocol.SUBPROTOCOL],
+                )
+            except OSError as exc:
+                self.listen_failed = True
+                observe.event("remote_local_listen_failed", port=port, error=str(exc))
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=retry_delay)
+                except asyncio.TimeoutError:
+                    retry_delay = min(retry_delay * 2, _LISTEN_RETRY_MAX_SECONDS)
+                continue
+            self.listen_failed = False
+            self.port = next(
+                (s.getsockname()[1] for s in self._server.sockets or [] if s.getsockname()), port
             )
-        except OSError as exc:
-            self.listen_failed = True
-            observe.event("remote_local_listen_failed", port=port, error=str(exc))
+            observe.event("remote_local_listening", port=self.port)
+            try:
+                await stop.wait()
+            finally:
+                self._server.close()
+                with contextlib.suppress(Exception):
+                    await self._server.wait_closed()
+                self.port = 0
             return
-        self.port = next(
-            (s.getsockname()[1] for s in self._server.sockets or [] if s.getsockname()), port
-        )
-        observe.event("remote_local_listening", port=self.port)
-        try:
-            await stop.wait()
-        finally:
-            self._server.close()
-            with contextlib.suppress(Exception):
-                await self._server.wait_closed()
 
     async def _handle(self, socket_conn) -> None:
         peer = ""
@@ -87,12 +97,29 @@ class LocalServer:
                 await socket_conn.close()
             return
         async with self._channels_lock:
-            if self._channels >= _MAX_LOCAL_CHANNELS:
-                observe.event("remote_local_channel_limit")
-                with contextlib.suppress(Exception):
-                    await socket_conn.close()
-                return
-            self._channels += 1
+            admitted = self._channels < _MAX_LOCAL_CHANNELS
+            if admitted:
+                self._channels += 1
+        if not admitted:
+            observe.event("remote_local_channel_limit")
+            with contextlib.suppress(Exception):
+                await socket_conn.close()
+            return
+        failed = False
+        try:
+            await self._handle_admitted(socket_conn)
+        except Exception as exc:
+            failed = True
+            with contextlib.suppress(Exception):
+                observe.log_exception("remote.local.channel", exc)
+        finally:
+            async with self._channels_lock:
+                self._channels = max(0, self._channels - 1)
+        if failed:
+            with contextlib.suppress(Exception):
+                await socket_conn.close()
+
+    async def _handle_admitted(self, socket_conn) -> None:
         loop = asyncio.get_running_loop()
         channel_id = bytes.fromhex(random_id(protocol.CHANNEL_ID_LEN))
         address = ""
@@ -174,8 +201,6 @@ class LocalServer:
             writer.close("local_closed")
             watchdog.cancel()
             channel.close()
-            async with self._channels_lock:
-                self._channels = max(0, self._channels - 1)
 
 
 def _is_loopback(address: str) -> bool:

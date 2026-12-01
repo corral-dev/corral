@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -53,6 +54,9 @@ LANE_MAX_BYTES = CHANNEL_MAX_BYTES + 4 * 1024 * 1024
 LANE_MAX_FRAMES = 256
 AGGREGATE_MAX_BYTES = 32 * 1024 * 1024
 AGGREGATE_MAX_FRAMES = 512
+# A stuck physical send must not hold the shared transport budget forever.
+_SEND_TIMEOUT = 60.0
+_SEND_CLOSE_TIMEOUT = 5.0
 
 
 class DestinationReset(RuntimeError):
@@ -120,10 +124,9 @@ class LaneWriter:
     ``submit`` is thread-safe and never blocks on the socket; callers (channel
     worker threads) only hand the already-encrypted frame over. Exactly one
     drain coroutine sends at a time. Reset and shutdown bookkeeping runs on the
-    owning event loop when it is available, so cancelling a queued frame can
-    never interrupt a socket send that already started — cancelling a partially
-    written frame would corrupt the transport, so that one frame is allowed to
-    finish and release its own accounting.
+    owning event loop when it is available, so cancelling a queued frame never
+    interrupts a send already in progress. A stalled send retires its entire
+    socket before cancellation; its accounting remains until it unwinds.
     """
 
     def __init__(
@@ -377,7 +380,7 @@ class LaneWriter:
             return refused
         error: BaseException | None = None
         try:
-            await socket.send(frame)
+            await self._send_bounded(socket, frame)
         except asyncio.CancelledError:
             self._settle_frame(entry, DestinationReset("lane_cancelled"))
             raise
@@ -385,6 +388,53 @@ class LaneWriter:
             error = exc
         self._settle_frame(entry, error)
         return error
+
+    async def _send_bounded(self, socket, frame: bytes) -> None:
+        """Retire a stalled socket before cancelling its in-flight send."""
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("lane send requires an asyncio task")
+        expired = False
+        close_task: asyncio.Task | None = None
+        cancel_timer: asyncio.TimerHandle | None = None
+
+        def expire() -> None:
+            nonlocal expired, close_task, cancel_timer
+            expired = True
+            try:
+                self._fail_lane(TimeoutError("physical socket send timed out"))
+            finally:
+                # Close this exact socket even if the transport replaced it.
+                close_task = loop.create_task(self._close_stalled_socket(socket))
+                cancel_timer = loop.call_later(_SEND_CLOSE_TIMEOUT + 0.1, task.cancel)
+
+        timer = loop.call_later(_SEND_TIMEOUT, expire)
+        try:
+            try:
+                await socket.send(frame)
+            except BaseException:
+                if not expired:
+                    raise
+                raise DestinationReset("send_timeout") from None
+            if expired:
+                raise DestinationReset("send_timeout")
+        finally:
+            timer.cancel()
+            if cancel_timer is not None:
+                cancel_timer.cancel()
+            if close_task is not None:
+                await close_task
+
+    @staticmethod
+    async def _close_stalled_socket(socket) -> None:
+        try:
+            await asyncio.wait_for(socket.close(), timeout=_SEND_CLOSE_TIMEOUT)
+        except Exception:
+            transport = getattr(socket, "transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.abort()
 
     def _settle_frame(self, entry: _Frame, error: BaseException | None) -> None:
         with self._lock:

@@ -211,8 +211,10 @@ class HostStartupTests(_TempStateMixin, unittest.TestCase):
         from corral.remote import daemon
 
         source = inspect.getsource(daemon.RemoteDaemon.run)
-        self.assertLess(source.index("self.local.run(stop)"), source.index("self.hub.start"))
-        self.assertLess(source.index("self.relay.run(stop)"), source.index("self.hub.start"))
+        self.assertLess(source.index('self._supervise_transport("local", self.local.run, stop)'),
+                        source.index("self.hub.start"))
+        self.assertLess(source.index('self._supervise_transport("relay", self.relay.run, stop)'),
+                        source.index("self.hub.start"))
 
 
 if __name__ == "__main__":  # pragma: no cover
