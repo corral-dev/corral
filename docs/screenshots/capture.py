@@ -128,9 +128,11 @@ def _demo_store():
     runtimes = []
     for rid, name in (
         ("claude", "Claude"),
-        ("antigravity", "Antigravity"),
-        ("cursor", "Cursor"),
         ("codex", "Codex"),
+        ("opencode", "OpenCode"),
+        ("cursor", "Cursor"),
+        ("pi", "Pi"),
+        ("antigravity", "Antigravity"),
     ):
         rt = mock.Mock()
         rt.id = rid
@@ -618,7 +620,11 @@ async def _capture_demo_gif() -> None:
                         _save_frame(app, search_frame)
                         await pilot.press("escape")
                         await pilot.pause(delay=0.3)
-                        keys = [session_key(session) for session in store.all_sessions()[:2]]
+                        keys = [
+                            session_key(session)
+                            for session in store.all_sessions()
+                            if session.get("cwd") == "/work/webapp"
+                        ][:2]
                         app.screen._open_split_from_selection(keys)
                         await pilot.pause(delay=0.6)
                         _save_frame(app, split_frame)
@@ -633,8 +639,68 @@ async def _capture_demo_gif() -> None:
                 split_layout.reset_default_layout_db()
 
 
+async def _capture_split_panes() -> None:
+    """多栏并排分屏：侧边栏 + 两路助手并行运行视图。"""
+    from corral import split_layout
+
+    store = _demo_store()
+    with tempfile.TemporaryDirectory() as layout_td:
+        with mock.patch.dict(
+            os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False,
+        ):
+            split_layout.reset_default_layout_db()
+            try:
+                app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
+                async with app.run_test(size=(140, 36)) as pilot:
+                    await pilot.pause(delay=0.5)
+                    await _collapse_hud(pilot)
+                    keys = [
+                        session_key(s)
+                        for s in store.all_sessions()
+                        if s.get("cwd") == "/work/webapp"
+                    ][:2]
+                    app.screen._open_split_from_selection(keys)
+                    await pilot.pause(delay=0.6)
+                    _save_frame(app, OUT_DIR / "split-panes.png")
+                    print(f"wrote {OUT_DIR / 'split-panes.png'}")
+            finally:
+                split_layout.reset_default_layout_db()
+
+
+async def _capture_handoff() -> None:
+    """跨助手上下文接力弹窗（Ctrl+T）：切到 Claude / Codex / OpenCode / Cursor / Pi / Antigravity。"""
+    from corral import split_layout
+    from corral.ui.modals import RuntimePickerModal
+
+    store = _demo_store()
+    with tempfile.TemporaryDirectory() as layout_td:
+        with mock.patch.dict(
+            os.environ, {"CORRAL_CACHE_DIR": str(layout_td)}, clear=False,
+        ):
+            split_layout.reset_default_layout_db()
+            try:
+                app = CorralApp(store, embed_ok=True, osc_report=_DEMO_OSC_REPORT)
+                async with app.run_test(size=(120, 32)) as pilot:
+                    await pilot.pause(delay=0.5)
+                    await _collapse_hud(pilot)
+                    await pilot.press("ctrl+t")
+                    for _ in range(40):
+                        if isinstance(app.screen, RuntimePickerModal):
+                            break
+                        await asyncio.sleep(0.05)
+                    if not isinstance(app.screen, RuntimePickerModal):
+                        raise RuntimeError("handoff modal did not open on ctrl+t")
+                    await pilot.pause(delay=0.4)
+                    _save_frame(app, OUT_DIR / "handoff.png")
+                    print(f"wrote {OUT_DIR / 'handoff.png'}")
+            finally:
+                split_layout.reset_default_layout_db()
+
+
 def main() -> None:
     asyncio.run(_capture())
+    asyncio.run(_capture_split_panes())
+    asyncio.run(_capture_handoff())
     asyncio.run(_capture_search())
     asyncio.run(_capture_new_session())
     asyncio.run(_capture_demo_gif())

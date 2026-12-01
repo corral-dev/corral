@@ -4,33 +4,180 @@
   <img src="docs/screenshots/corral-icon.png" alt="Corral" width="112" height="112">
 </p>
 <h1 align="center">Corral</h1>
-<p align="center"><strong>Run all your coding agents from one terminal — and pick them up from your phone.</strong></p>
-<p align="center">Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity side by side. See who needs an answer, open up to four panes together, and keep hosted agents running after you close the workspace.</p>
+<p align="center"><strong>Run all your coding agents from one terminal — and pick them up from your Mac or iPhone.</strong></p>
+<p align="center">
+  Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity side by side.<br>
+  Bring your own local subscriptions. See who needs an answer, search across every session, hand off work between assistants, and keep hosted agents running after you close the terminal.
+</p>
 
 <p align="center">
   <a href="https://github.com/corral-dev/corral-tui/releases/latest"><img src="https://img.shields.io/github/v/release/corral-dev/corral-tui?color=256B4C&label=release" alt="Latest release"></a>
   <a href="https://github.com/corral-dev/corral-tui/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/corral-dev/corral-tui/test.yml?label=tests" alt="Tests"></a>
   <a href="https://github.com/x0c/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-x0c%2Ftap%2Fcorral-256B4C" alt="Homebrew"></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-256B4C" alt="Platforms: macOS and Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
+
+<h4 align="center"><a href="#install">Install CLI</a> &nbsp;·&nbsp; <a href="https://github.com/corral-dev/corral-apple/releases/latest">Download Mac App</a> &nbsp;·&nbsp; <a href="https://github.com/corral-dev/corral-apple#iphone">iPhone Source Guide</a></h4>
 
 <p align="center">
   <img src="docs/screenshots/demo.gif" alt="Switching between coding-agent sessions, searching conversation history, and opening two sessions side by side in Corral" width="100%">
 </p>
-<p align="center"><em>One sidebar for all six assistants — preview conversations, search history, or work side by side.</em></p>
+
+## Features
+
+<table>
+<tr>
+<td width="46%" valign="middle">
+
+### Unified 6-Agent Cockpit
+
+Track Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity in one live sidebar with unread, working, and waiting-for-answer status indicators. Cycle **Focus**, **Active**, or **All**, filter by assistant and project, and clear folded filters with a single click (`×`).
+
+[Terminal guide →](docs/TERMINAL_UI_KNOWLEDGE_BASE.md)
+
+</td>
+<td width="54%">
+  <img src="docs/screenshots/list.png" alt="Corral terminal UI with Claude Code, Antigravity, Cursor, and Codex sessions in the sidebar next to a live Markdown preview" width="100%">
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Cross-Agent Context Handoff
+
+Want Codex to review what Claude built, or hit a limit mid-task? Press `Ctrl+T` and pick **New session from this history** to transfer context and the exact working directory cleanly across all six assistants—or export, fork, and restart in place.
+
+[Handoff & CLI guide →](docs/SKILL.md)
+
+</td>
+<td width="54%">
+  <img src="docs/screenshots/handoff.png" alt="Corral session action and cross-agent handoff modal transferring a Claude Code session to Codex, OpenCode, Cursor, Pi, or Antigravity" width="100%">
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Parallel Split Panes & Live Terminals
+
+Mark two to four sessions in the same project (`Space`, then `Enter`) to supervise multiple assistants side by side. Mix embedded live terminals with transcript previews, jump focus back with `Ctrl+\`, and leave hosted agents running cleanly in `tmux`.
+
+</td>
+<td width="54%">
+  <img src="docs/screenshots/split-panes.png" alt="Corral split view running a Claude Code session and a Cursor session side by side with the multi-assistant top bar" width="100%">
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Instant Full-Text Search
+
+Press `Ctrl+F` to search across user prompts and assistant replies from every installed agent in milliseconds—with highlighted match excerpts and direct jump into the conversation while leaving open panes untouched.
+
+</td>
+<td width="54%">
+  <img src="docs/screenshots/search.png" alt="Full-text search modal matching regression test hits across Claude Code, Antigravity, Cursor, and Codex sessions" width="100%">
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Quick Start & Direct CLI Launch
+
+Start a fresh session (`Ctrl+N`) from your five most recent assistant × project combos, filter project folders, browse any directory via `More…`, or launch directly from the shell with `corral claude`, `corral codex`, or `corral antigravity`.
+
+</td>
+<td width="54%">
+  <img src="docs/screenshots/new-session.png" alt="New session picker showing Quick Start combinations, project filtering, and all six coding assistants" width="100%">
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Background Workflows & Quota Fallback
+
+Orchestrate multi-step playbooks (`corral workflow`) with capability routing, automatic quota fallback (`claude` → `codex`), and resumable checkpoints in the background—keeping automated tasks out of your interactive session list while viewing live task graphs on macOS.
+
+</td>
+<td width="54%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-workflows-dark.png">
+    <img src="docs/screenshots/mac-workflows-light.png" alt="Live 24-module parallel workflow graph on macOS showing capability routing, automatic fallback from Claude quota limits to Codex, step inspection, and resume actions" width="100%">
+  </picture>
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Native Mac Split View & Code Cards
+
+Install the native macOS companion (`corral-apple`) and run `corral remote pair` to open up to four panes side by side—reading syntax-highlighted rounded code cards, opening `:line` paths in Finder, or toggling any pane straight into its live Metal terminal.
+
+[corral-apple →](https://github.com/corral-dev/corral-apple) · [Remote guide →](docs/REMOTE_KNOWLEDGE_BASE.md)
+
+</td>
+<td width="54%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-split-dark.png">
+    <img src="docs/screenshots/mac-split-light.png" alt="Corral for Mac showing side-by-side Claude Code and Codex sessions with syntax-highlighted code cards and session sidebar" width="100%">
+  </picture>
+</td>
+</tr>
+<tr>
+<td width="46%" valign="middle">
+
+### Pick Up from Your iPhone
+
+Step away from your desk without pausing your agents. Triage unread and waiting sessions over local Wi-Fi or your self-hosted E2EE [corral-relay](https://github.com/corral-dev/corral-relay), queue follow-ups, answer prompts, and receive APNs push notifications.
+
+</td>
+<td width="54%" align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-sessions-dark.png">
+    <img src="docs/screenshots/iphone-sessions-light.png" alt="Corral for iPhone session list showing unread and waiting badges across assistants" width="48%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-chat-dark.png">
+    <img src="docs/screenshots/iphone-chat-light.png" alt="Corral for iPhone conversation view with code cards and tool activity" width="48%">
+  </picture>
+</td>
+</tr>
+</table>
+
+**Also in the box:**
+
+- **Keepalive across disconnects:** Hosted agents run inside `tmux`, so closing Corral or dropping SSH never interrupts active work.
+- **Zero-lock shell interception (`shim`):** Launch `claude`, `codex`, `opencode`, `cursor`, `pi`, or `antigravity` from any shell and still inspect or attach to them cleanly inside Corral.
+- **Weekly activity card (`corral flex`):** Generate an animated local summary or 1200×630 PNG across all your assistants—powered by [agentflex](https://github.com/corral-dev/agentflex).
+- **Scriptable & automation-ready:** Run `corral list --compact`, `corral search "term" --deep`, and `corral show <id>` with structured JSON/TSV/JSONL output for scripts and orchestrators.
+- **Extensible plugins & quotas:** Manage host plugins (`corral plugin`) and view read-only quota limits when [subswap](https://github.com/x0c/subswap) is available.
+
+---
+
+## Supported Coding Agents
+
+Works directly with your existing local CLI installations and subscriptions—no proxy billing or vendor lock-in:
 
 <p align="center">
-  <img src="docs/screenshots/list.png" alt="Corral light-theme terminal UI with Claude Code, Antigravity, Cursor, and Codex sessions in the sidebar next to a conversation preview" width="100%">
+  <kbd>Claude Code</kbd> &nbsp;
+  <kbd>Codex</kbd> &nbsp;
+  <kbd>OpenCode</kbd> &nbsp;
+  <kbd>Cursor</kbd> &nbsp;
+  <kbd>Pi</kbd> &nbsp;
+  <kbd>Antigravity</kbd>
 </p>
 
-## Choose what to install
+---
 
-| Component | Purpose | Platform & availability |
+## Corral Suite
+
+| Component | Role | Platform & Availability |
 | --- | --- | --- |
-| **[Terminal workspace & host](https://github.com/corral-dev/corral-tui)** | Run, monitor, search, and hand off coding agents in one terminal. | macOS / Linux · Available below |
-| **[Mac & iPhone clients](https://github.com/corral-dev/corral-apple)** | Follow replies, answer questions, and switch between chat and terminal away from tmux. | Mac (`macOS 26+`): [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest) or Homebrew Cask · iPhone (`iOS 17+`): Xcode source build |
-| **[Self-hosted relay](https://github.com/corral-dev/corral-relay)** | Connect your host and Apple clients across networks with E2EE and optional APNs. | macOS / Linux / Windows · AGPL-3.0-only |
-| **Corral Ideas** | Jot loose ideas locally and turn them into coding-agent tasks. | Planned |
+| **[corral-tui](https://github.com/corral-dev/corral-tui)** | Terminal workspace, session manager, workflows, and remote host CLI | macOS / Linux · MIT |
+| **[corral-apple](https://github.com/corral-dev/corral-apple)** | Native Mac (`macOS 26+`) and iPhone (`iOS 17+`) companion apps | Mac: [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest) / Homebrew Cask · iPhone: Xcode source build · GPL-3.0 |
+| **[corral-relay](https://github.com/corral-dev/corral-relay)** | Self-hosted, end-to-end encrypted WebSocket relay + optional APNs | macOS / Linux / Windows · AGPL-3.0-only |
+
+---
 
 ## Install
 
@@ -41,182 +188,75 @@ brew install x0c/tap/corral
 corral
 ```
 
-Use the full tap name: `brew install corral` installs an unrelated project. Homebrew installs Python and tmux for you.
+Use the full tap name: bare `brew install corral` installs an unrelated project. Homebrew handles Python and `tmux` automatically.
 
-Upgrade with `brew update && brew upgrade x0c/tap/corral`, or run `corral update` for interactive self-updates. When `/Applications/Corral.app` is installed, `corral update` keeps the Mac app synchronized with the CLI version (pass `--no-mac` to skip).
+Upgrade with `brew update && brew upgrade x0c/tap/corral`, or run `corral update` for interactive upgrades (also keeps `/Applications/Corral.app` synchronized unless `--no-mac` is passed).
 
 <details>
 <summary>Without Homebrew (macOS / Linux direct installer)</summary>
 
-Install **Python 3.10+** and **tmux 3.2+** (the installer sets up an isolated Python and tmux bundle on macOS if missing), then run:
+Install **Python 3.10+** and **tmux 3.2+** (on macOS, the installer sets up an isolated Python and `tmux` bundle if missing), then run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/corral-dev/corral-tui/main/install.sh | bash
 corral
 ```
 
-Follow the installer's PATH instructions if your terminal cannot find `corral`. A source-build fallback requires Rust.
+Follow the printed `PATH` instructions if your shell cannot find `corral`. Building wheels from source requires Rust.
 
 </details>
 
-Install and sign in to at least one supported coding assistant separately. Corral is free and MIT-licensed; each assistant uses its own account and may incur charges. **Windows and WSL are not supported.**
+Install and sign in to at least one supported coding assistant separately. Corral launches supported CLIs with automatic-approval modes enabled where available so agents run without blocking on local prompts. **Windows and WSL are not supported.**
 
-## What Corral does
-
-- **See who needs you.** Running agents, unread results, and sessions waiting for your answer appear in one sidebar across Claude Code, Codex, OpenCode, Cursor, Pi, and Antigravity.
-- **Work side by side.** Open up to four sessions in split panes, group related work, and pin active tasks to the top.
-- **Keep agents running.** Hosted sessions keep running after you close Corral or disconnect SSH, as long as the host stays awake.
-- **Hand work to another assistant.** Pass a task and its conversation history to a new session in a different assistant — for example, Claude implements and Codex reviews.
-- **Continue from your phone or Mac.** Stream replies live, queue follow-ups, inspect usage limits, or answer agent questions away from the terminal with the native Apple app.
-- **Find past conversations fast.** Cycle the quick filter through Focus, Active, and all sessions, combine it with agent and project pickers (and clear active filters in one click with the collapsed `×` button), or search full conversation text across every assistant while leaving open panes untouched.
-
-## Start using it
-
-Open `corral`. Existing assistant sessions appear in the sidebar. Selecting a conversation previews its transcript without launching the agent. Press `Enter` to resume an ended session or attach to a hosted terminal.
-
-Press `Ctrl+N` to start a new session. Quick Start remembers your five most recent assistant and project combinations — pick one to launch immediately, or right-click to remove it. You can also launch directly from your shell:
+### Pair Mac & iPhone
 
 ```bash
-corral claude
-# Also: corral codex | corral opencode | corral cursor | corral pi | corral antigravity
+brew install --cask x0c/tap/corral-mac   # installs Mac app + synced corral CLI
+corral remote pair                        # run on your agent host machine
 ```
 
-Mark two to four sessions with `Space`, then press `Enter` to open them side by side. Closing a pane only hides the view; it does not stop a hosted agent.
+Scan or paste the code over your local network (use `corral remote pair --readonly` for view-only access). Away from LAN, run your own [corral-relay](https://github.com/corral-dev/corral-relay#quick-start); Corral does not include a shared hosted relay.
 
-To continue in another assistant, open or select a session, press `Ctrl+T`, and pick a target. For example, after Claude finishes an implementation, hand that conversation to Codex for review. The original session stays intact while the receiving assistant reads the history it needs. Press `Enter` instead when you want the original assistant's native resume.
+---
 
-Press `Ctrl+\` to return keyboard focus to the sidebar. Quitting Corral leaves hosted agents running.
-
-Corral launches supported assistants with their automatic-approval modes enabled where available, so those agents act with your local user permissions.
-
-### Keys to remember
+## Shortcuts & CLI Usage
 
 | Key | Action |
 | --- | --- |
 | `/` | Filter projects and session titles |
-| `Ctrl+F` | Search conversation text |
-| `Enter` | Resume or enter the selected session |
-| `Ctrl+N` | Start a new session |
-| `Ctrl+P` | Pin or unpin the selected session |
-| `Space`, then `Enter` | Select two to four sessions and split the view |
-| `Ctrl+T` | Actions menu: export, copy, or hand off a session |
-| `Ctrl+\` | Return input focus to the sidebar |
-| `Esc` | Close the current dialog or quit |
-
-Sidebar shortcuts apply while the sidebar has focus. The footer shows the actions available in the current view.
-
-<details>
-<summary>More TUI screens: full-text search &amp; new session picker</summary>
-
-<p align="center">
-  <img src="docs/screenshots/search.png" alt="Full-text search showing matching conversation excerpts" width="100%">
-</p>
-<p align="center">
-  <img src="docs/screenshots/new-session.png" alt="New session modal showing Quick Start presets, project filter, and all six assistants" width="100%">
-</p>
-
-</details>
-
-## Share your week
-
-`corral flex` renders an animated summary of the last 7 days across every assistant: tokens, sessions, daily totals, peak parallel sessions, agent share, and an hour-by-weekday activity map. Press `s` to save a 1200×630 PNG for sharing. Everything is read locally and nothing is uploaded. The card is powered by [agentflex](https://github.com/corral-dev/agentflex), which also runs standalone:
+| `Ctrl+F` | Full-text search across conversation history |
+| `Enter` | Resume ended session or attach to live pane |
+| `Ctrl+N` | Start a new session (`NewSessionModal`) |
+| `Ctrl+P` | Pin or unpin session |
+| `Space`, then `Enter` | Open 2–4 same-project sessions in split view |
+| `Ctrl+T` | Session actions: export, fork, restart, or cross-agent handoff |
+| `Ctrl+\` | Return focus to the sidebar |
+| `Esc` | Dismiss modal or quit (`tmux` sessions keep running) |
 
 ```bash
-corral flex          # or: npx agentflex
-corral flex --month  # or --all, --png week.png
+corral claude                     # launch new session (also codex, opencode, cursor, pi, antigravity)
+corral list --top 10 --compact    # scriptable session list
+corral search "login" --deep      # full-text search from the shell
+corral show <id> --messages 10    # inspect conversation messages
+corral flex                       # animated 7-day activity card (press `s` to export PNG)
 ```
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/corral-dev/agentflex/main/docs/demo.gif" alt="agentflex animated card with fictional data" width="100%">
-</p>
+See the [command reference](docs/SKILL.md) for JSON/TSV/JSONL options and automation contracts.
 
-## Pick up from your Mac or iPhone
+---
 
-The native Apple app connects to the same sessions as the terminal: read syntax-highlighted Markdown chat or switch to live terminal view side by side, queue follow-ups, or answer questions away from your desk.
+## Privacy & Help
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mac-split-dark.png">
-    <img src="docs/screenshots/mac-split-light.png" alt="Corral for Mac showing a Claude Code session and a Codex review side by side, with the session sidebar" width="100%">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-sessions-dark.png">
-    <img src="docs/screenshots/iphone-sessions-light.png" alt="Corral for iPhone showing the session list with fictional development sessions" width="45%">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/iphone-chat-dark.png">
-    <img src="docs/screenshots/iphone-chat-light.png" alt="Corral for iPhone showing a code review conversation with syntax-highlighted code and tool activity" width="45%">
-  </picture>
-</p>
-
-- **Mac:** install with `brew install --cask x0c/tap/corral-mac` or download the [signed DMG](https://github.com/corral-dev/corral-apple/releases/latest) (macOS 26+). Updates itself via Sparkle.
-- **iPhone:** [build from source](https://github.com/corral-dev/corral-apple#iphone) with Xcode (iOS 17+). A public App Store or TestFlight download is not available yet.
-
-Installing the CLI does not install the Mac app. Installing the Mac app automatically installs or updates the matching CLI version (editable source checkouts are never overwritten). With the app installed, run this on the machine hosting your agents:
-
-```bash
-corral remote pair
-```
-
-Pairing starts remote access and installs any missing remote components. On the same local network, scan or paste the pairing code in the app. Away from home, configure a relay you host yourself; Corral does not bundle a shared public relay. Remote traffic is end-to-end encrypted. For cross-network access, follow the [relay quick start](https://github.com/corral-dev/corral-relay#quick-start). Use `corral remote pair --readonly` when a device should only view sessions.
-
-## Privacy
-
-- Session browsing, full-text search, and `corral flex` read local assistant history only.
-- Optional title generation uses your configured model gateway, or an installed agent's existing login when no gateway is configured. Short excerpts may consume quota on that account.
-- Update checks contact GitHub.
-- Pairing a device authorizes it to read and act on your sessions; remote traffic is end-to-end encrypted.
-
-See the [privacy policy](PRIVACY.md) for data flows and controls.
-
-## For scripts and coding agents
-
-```bash
-corral list --top 10 --compact
-corral search "login" --deep
-corral show <session-id> --messages 10 --compact
-```
-
-See the [command reference](docs/SKILL.md) for JSON/TSV and JSONL export, automation flags, and handoff planning.
-
-## FAQ
-
-### How is Corral different from cloud sandboxes or plain tmux?
-
-Corral is a local-first terminal workspace over `tmux` on macOS and Linux. It runs the coding CLIs already installed on your machine directly — no throwaway containers or hosted broker — while adding unified attention indicators, up to four split panes, full-text conversation search, cross-agent handoff, and native iPhone/Mac sync.
-
-### How can I monitor or reply to Claude Code and Codex from my iPhone or Mac?
-
-Install the native [Corral Apple app](https://github.com/corral-dev/corral-apple) and run `corral remote pair` on your host. Connections work directly over your local network or through a self-hosted [corral-relay](https://github.com/corral-dev/corral-relay) with end-to-end encryption. Signed Mac builds are available via Homebrew Cask or [Releases](https://github.com/corral-dev/corral-apple/releases/latest); the iPhone app currently requires building from source with Xcode.
-
-### How do I hand off a Claude Code session to Codex or another assistant?
-
-Open or select a session, press `Ctrl+T`, and choose the target assistant. Corral starts a new session for that assistant with access to the source conversation history while leaving the original session untouched.
-
-### Does Corral upload my code or conversation history?
-
-No. Session browsing, full-text search, and `corral flex` run 100% locally on your machine. Optional title generation uses your configured model gateway or an installed assistant's existing login, update checks query GitHub, and paired devices communicate with end-to-end encryption.
-
-## Help and contribute
-
-- [Command reference](docs/SKILL.md) — CLI usage and automation
-- [Terminal guide](docs/TERMINAL_UI_KNOWLEDGE_BASE.md) — panes, groups, focus, and shortcuts
-- [Remote guide](docs/REMOTE_KNOWLEDGE_BASE.md) — phone pairing and self-hosted access
-- [Contributing](CONTRIBUTING.md) — development and pull requests
-- [Report a bug or suggest an improvement](https://github.com/corral-dev/corral-tui/issues/new/choose) — include your OS, terminal, Corral version, and steps to reproduce. Remove private conversation content from reports.
-
-If Corral fits your workflow, star the repository to find it again.
+- Session browsing, full-text search, and `corral flex` run strictly locally on your machine.
+- Optional title generation uses your configured model gateway or an installed assistant's local session. Update checks contact GitHub.
+- Paired Apple devices communicate over end-to-end encryption. See [PRIVACY.md](PRIVACY.md) for full details.
+- **Docs & Issues:** [Command reference](docs/SKILL.md) · [Terminal guide](docs/TERMINAL_UI_KNOWLEDGE_BASE.md) · [Remote guide](docs/REMOTE_KNOWLEDGE_BASE.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](https://github.com/corral-dev/corral-tui/issues/new/choose)
 
 ## Related Tools
 
-If you run multiple AI coding agents daily, check out the rest of the local-first toolkit:
-
 | Repository | Description |
 | :--- | :--- |
-| **[corral-apple](https://github.com/corral-dev/corral-apple)** | Native Mac (macOS 26+) and iPhone (iOS 17+) clients for Corral sessions, split chat, and live terminals. |
+| **[corral-apple](https://github.com/corral-dev/corral-apple)** | Native Mac (`macOS 26+`) and iPhone (`iOS 17+`) clients for Corral sessions, workflows, split chat, and live terminals. |
 | **[corral-relay](https://github.com/corral-dev/corral-relay)** | Self-hosted, end-to-end encrypted WebSocket relay and optional APNs bridge for Corral. |
 | **[subswap](https://github.com/x0c/subswap)** | Check remaining quota and switch Claude Code, Codex, Cursor, Kimi Code, OpenCode, Command Code, and Antigravity accounts without logging out. |
 | **[agentsync](https://github.com/x0c/agentsync)** | Sync `AGENTS.md`, `CLAUDE.md`, skills, and MCP configs across coding agents from one local source of truth. |
