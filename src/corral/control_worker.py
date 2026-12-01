@@ -530,6 +530,7 @@ def _bind_native(state: dict, store: RunStore, run_id: str, hub, runtime) -> boo
     others use the store's hosted-identity machinery (Codex claims).
     Returns True when bound (store session_ref/history_path updated).
     """
+    from corral.corral_id import corral_id_for_session
     from corral.models import session_key
 
     record = store.get(run_id)
@@ -542,24 +543,38 @@ def _bind_native(state: dict, store: RunStore, run_id: str, hub, runtime) -> boo
         session = found[0]
         session["keepalive_name"] = binding.get("pane") or record.get("host")
         _seed_hub(hub, session)
-        key = session_key(session)
-        if not _lock_target(state, store, key):
+        hub_key = session_key(session)
+        ref = corral_id_for_session(session) or hub_key
+        if not _lock_target(state, store, ref):
             return "locked"
-        binding.update(session_ref=key, pane=session["keepalive_name"], history_path=str(session["path"]))
+        binding.update(
+            session_ref=ref,
+            hub_key=hub_key,
+            native_id=session.get("id"),
+            pane=session["keepalive_name"],
+            history_path=str(session["path"]),
+        )
         store.update(
-            run_id, {"session_ref": key, "history_path": str(session["path"]), "identity_evidence": "preassigned"}
+            run_id, {"session_ref": ref, "history_path": str(session["path"]), "identity_evidence": "preassigned"}
         )
         return True
     hub.store.refresh()
-    key = hub.resolve_session_key(binding.get("session_ref") or "")
-    session = hub.store.find_session(key)
+    hub_key = hub.resolve_session_key(binding.get("hub_key") or binding.get("session_ref") or "")
+    session = hub.store.find_session(hub_key)
     if not session or session.get("provisional") or not session.get("path"):
         return False
-    if not _lock_target(state, store, key):
+    ref = corral_id_for_session(session) or hub_key
+    if not _lock_target(state, store, ref):
         return "locked"
-    binding.update(session_ref=key, pane=session.get("keepalive_name"), history_path=str(session["path"]))
+    binding.update(
+        session_ref=ref,
+        hub_key=hub_key,
+        native_id=session.get("id"),
+        pane=session.get("keepalive_name"),
+        history_path=str(session["path"]),
+    )
     store.update(
-        run_id, {"session_ref": key, "history_path": str(session["path"]), "identity_evidence": "hosted_binding"}
+        run_id, {"session_ref": ref, "history_path": str(session["path"]), "identity_evidence": "hosted_binding"}
     )
     return True
 
@@ -570,11 +585,17 @@ def _follow_continuation(state: dict, store: RunStore, run_id: str, hub, runtime
     Only the exact original id or a session whose ``continued_from`` chain
     names it qualifies; the run marker then proves which file holds the run.
     """
+    from corral.corral_id import corral_id_for_session
     from corral.models import session_key
 
     binding = state["binding"]
-    runtime_id, _, original = str(spec.get("session_ref") or binding.get("session_ref") or "").partition(":")
-    if not original or runtime_id != runtime.id:
+    original = str(binding.get("native_id") or "")
+    if not original:
+        raw_ref = str(binding.get("hub_key") or spec.get("session_ref") or binding.get("session_ref") or "")
+        runtime_id, _, original = raw_ref.partition(":")
+        if runtime_id != runtime.id:
+            return False
+    if not original:
         return False
     sessions = runtime.scan_sessions(50, keep_ids={original})
     chain = [s for s in sessions if s.get("id") == original or original in (s.get("continued_from") or [])]
@@ -585,11 +606,17 @@ def _follow_continuation(state: dict, store: RunStore, run_id: str, hub, runtime
         return False
     latest["keepalive_name"] = binding.get("pane")
     _seed_hub(hub, latest)
-    key = session_key(latest)
-    if not _lock_target(state, store, key):
+    hub_key = session_key(latest)
+    ref = corral_id_for_session(latest) or hub_key
+    if not _lock_target(state, store, ref):
         return "locked"
-    binding.update(session_ref=key, history_path=str(latest["path"]))
-    store.update(run_id, {"session_ref": key, "history_path": str(latest["path"])})
+    binding.update(
+        session_ref=ref,
+        hub_key=hub_key,
+        native_id=latest.get("id"),
+        history_path=str(latest["path"]),
+    )
+    store.update(run_id, {"session_ref": ref, "history_path": str(latest["path"])})
     obs = state["obs"]
     obs["reader"], obs["events"], obs["base"] = None, {}, -1
     return True
@@ -665,6 +692,8 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
     def resolve_target(session_ref: str) -> dict:
         from corral import embed
         from corral.control import resolve_target as _host_resolve
+        from corral.corral_id import corral_id_for_session
+        from corral.models import session_key
 
         try:
             session = _host_resolve(hub.registry, session_ref)
@@ -677,7 +706,15 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
             state["initial_pane_alive"] = bool(mapping["pane"] and embed.pane_liveness(mapping["pane"]) == "alive")
         except Exception:  # noqa: BLE001 - best-effort probe only
             state["initial_pane_alive"] = False
-        state["binding"] = {"session_ref": session_ref, "pane": mapping["pane"], "history_path": session.get("path")}
+        hub_key = session_key(session)
+        ref = corral_id_for_session(session) or session_ref
+        state["binding"] = {
+            "session_ref": ref,
+            "hub_key": hub_key,
+            "native_id": session.get("id"),
+            "pane": mapping["pane"],
+            "history_path": session.get("path"),
+        }
         return mapping
 
     def target_busy(session: dict) -> bool:
@@ -733,8 +770,18 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
         store.update(run_id, {"host": name})
         if name and accept_startup_trust(runtime.id, name):
             state["startup_dialog"] = "workspace_trust_accepted"
-        state["binding"] = {"session_ref": key, "pane": name, "native_id": native_id, "history_path": None}
+        state["binding"] = {
+            "session_ref": key,
+            "hub_key": key,
+            "pane": name,
+            "native_id": native_id,
+            "history_path": None,
+        }
         return dict(state["binding"])
+
+    def _hub_key(fallback_ref: str = "") -> str:
+        binding = state["binding"]
+        return str(binding.get("hub_key") or binding.get("session_ref") or fallback_ref)
 
     def prepare(session_ref: str, deadline: float):
         from corral.remote.sessions import ActionError
@@ -762,7 +809,7 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
                 except Exception:  # noqa: BLE001 - pause message probe best effort
                     pass
                 time.sleep(0.2)
-        key = state["binding"].get("session_ref") or session_ref
+        key = _hub_key(session_ref)
         try:
             baseline = hub.prepare_text_delivery(key, deadline)
         except ActionError as exc:
@@ -809,17 +856,17 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
             raise UncertainDelivery(exc.message) from exc
 
     def submit(session_ref: str, text: str) -> None:
-        _send_text(state["binding"].get("session_ref") or session_ref, text)
+        _send_text(_hub_key(session_ref), text)
 
     def verify(session_ref: str, baseline) -> None:
         # Uncaught hub errors settle exactly like the historical supervisor:
         # delivery preserved, execution unknown, hub error code kept.
-        hub.verify_text_injected(state["binding"].get("session_ref") or session_ref, baseline)
+        hub.verify_text_injected(_hub_key(session_ref), baseline)
 
     def interrupt(session_ref: str) -> None:
         from corral.remote.sessions import ActionError, PartialInjectionError
 
-        key = state["binding"].get("session_ref") or session_ref
+        key = _hub_key(session_ref)
         profile_keys = tuple(getattr(runtime, "interrupt_keys", ("Escape",)) or ("Escape",))
         _ = profile_keys  # interrupt keys stay adapter-owned; the hub sends them.
         try:
@@ -830,15 +877,14 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
             raise UncertainDelivery(exc.message) from exc
 
     def answer(session_ref: str, request_id: str, answers) -> dict:
-        outcome = hub.answer_question(state["binding"].get("session_ref") or session_ref, request_id, answers)
+        outcome = hub.answer_question(_hub_key(session_ref), request_id, answers)
         return {"status": (outcome or {}).get("status"), "detail": (outcome or {}).get("detail")}
 
     def steer(session_ref: str, wire_text: str) -> None:
-        _send_text(state["binding"].get("session_ref") or session_ref, wire_text)
+        _send_text(_hub_key(session_ref), wire_text)
 
     def _lookup_session() -> dict:
-        binding = state["binding"]
-        return _hub_session(hub, binding.get("session_ref") or spec.get("session_ref") or "")
+        return _hub_session(hub, _hub_key(spec.get("session_ref") or ""))
 
     def _ensure_reader(session: dict):
         import sesskit
@@ -1047,7 +1093,7 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
 
     def list_questions(session_ref: str) -> list:
         try:
-            prompts = hub.prompts(state["binding"].get("session_ref") or session_ref)
+            prompts = hub.prompts(_hub_key(session_ref))
         except Exception:  # noqa: BLE001 - questions are evidence, never a crash
             return []
         keep = (

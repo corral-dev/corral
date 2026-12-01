@@ -215,7 +215,7 @@ def parse_from_agent(value: str | None) -> str | None:
     if not sep or not runtime_id or not ident:
         raise ControlError(
             "usage_error",
-            "--from-agent needs a complete runtime:id reference (e.g. opencode:ses_abc123).",
+            "--from-agent needs a complete runtime:id reference (e.g. pi:4r7w9k2m).",
             EXIT_USAGE,
             hint="Supported runtimes: " + ", ".join(sorted(ACTIVE_RUNTIME_IDS)),
         )
@@ -234,6 +234,15 @@ def parse_from_agent(value: str | None) -> str | None:
         )
     if "\x00" in text:
         raise ControlError("usage_error", "--from-agent contains a NUL byte.", EXIT_USAGE)
+    from corral.corral_id import CORRAL_ID_SUFFIX_LEN, normalize_corral_id
+
+    normalized = normalize_corral_id(f"{runtime_id}:{ident}")
+    suffix_ok = (
+        len(normalized.partition(":")[2]) == CORRAL_ID_SUFFIX_LEN
+        and len(ident.replace("-", "")) == CORRAL_ID_SUFFIX_LEN
+    )
+    if suffix_ok:
+        return normalized
     return f"{runtime_id}:{ident}"
 
 
@@ -321,31 +330,35 @@ def _hosted_sender(registry, env) -> str | None:
         return None
     for session in sessions:
         if session.get("keepalive_name") == name and session.get("id"):
-            return f"{runtime_id}:{session['id']}"
+            from corral.corral_id import derive_corral_id
+
+            return derive_corral_id(runtime_id, str(session["id"])) or f"{runtime_id}:{session['id']}"
     return None
 
 
 def detect_sender(registry=None, env=None) -> str | None:
-    """The calling agent's ``runtime:id``, or None for an unattributed caller.
+    """The calling agent's unified Corral ID (``runtime:xxxxxxxx``), or None for an unattributed caller.
 
     Reads the runtime's own tool-shell session variable. When several are
     inherited (an agent launched inside another), the nearest runtime process
     in this process's ancestry decides, then the hosted pane's runtime. Falls
     back to the hosted pane identity (needed for Cursor).
     """
+    from corral.corral_id import derive_corral_id
+
     env = os.environ if env is None else env
     found = {rid: str(env.get(var) or "").strip() for rid, var in SENDER_ENV}
     found = {rid: ident for rid, ident in found.items() if ident and len(ident) <= 200}
     if len(found) == 1:
         rid, ident = next(iter(found.items()))
-        return f"{rid}:{ident}"
+        return derive_corral_id(rid, ident) or f"{rid}:{ident}"
     if found:
         chosen = _nearest_runtime(set(found))
         if chosen is None and env.get("CORRAL_RUNTIME") in found:
             chosen = env["CORRAL_RUNTIME"]
         if chosen is None:
             chosen = next(rid for rid, _ in SENDER_ENV if rid in found)
-        return f"{chosen}:{found[chosen]}"
+        return derive_corral_id(chosen, found[chosen]) or f"{chosen}:{found[chosen]}"
     return _hosted_sender(registry, env)
 
 
@@ -409,14 +422,18 @@ def build_agent_text(prompt: str, *, from_agent: str | None, no_footer: bool = F
 
 
 def resolve_target(registry, ref: str) -> dict:
-    """Resolve one complete ``runtime:id`` without recency guessing."""
+    """Resolve one complete ``runtime:id`` (unified Corral ID or native ID) without recency guessing."""
+    from corral.corral_id import matches_corral_id
+
     runtime_id, sep, ident = str(ref or "").partition(":")
+    runtime_id = runtime_id.strip().lower()
+    ident = ident.strip()
     if not sep or not ident:
         raise ControlError(
             "usage_error",
             "Control writes need a complete runtime:id reference.",
             EXIT_USAGE,
-            hint="Copy runtime and id from search/show output, e.g. claude:<full-session-id>.",
+            hint="Copy the Corral ID from list/search/show output, e.g. pi:4r7w9k2m.",
         )
     if runtime_id not in ACTIVE_RUNTIME_IDS:
         raise ControlError(
@@ -427,13 +444,16 @@ def resolve_target(registry, ref: str) -> dict:
         )
     runtime = registry.get(runtime_id)
     sessions = runtime.scan_sessions(_RESOLVE_DEPTH, keep_ids={ident})
-    matches = [s for s in sessions if s.get("id") == ident]
+    matches = [
+        s for s in sessions
+        if s.get("id") == ident or matches_corral_id(s, f"{runtime_id}:{ident}")
+    ]
     if len(matches) != 1:
         raise ControlError(
             "not_found",
             f"No session has the exact reference {ref}.",
             EXIT_NOT_FOUND,
-            hint="Prefixes are not accepted for writes; use the full id from search or show.",
+            hint="Prefixes are not accepted for writes; use the full Corral ID from list, search, or show.",
         )
     from corral import liveness
 
@@ -451,8 +471,10 @@ def control_capability(session: dict) -> tuple[str, str]:
 
 
 def target_payload(session: dict) -> dict:
+    from corral.corral_id import corral_id_for_session
+
     mode, reason = control_capability(session)
-    ref = session_key(session)
+    ref = corral_id_for_session(session) or session_key(session)
     stable = {
         "session_ref": ref,
         "cwd": str(session.get("cwd") or ""),
@@ -500,8 +522,17 @@ def fresh_plan(runtime, cwd: str, model: str | None):
 
 
 def self_target(session: dict, caller: dict) -> bool:
+    from corral.corral_id import corral_id_for_session
+
     name = str(session.get("keepalive_name") or "")
-    return bool(caller.get("pane_ident")) and name.endswith("-" + str(caller["pane_ident"]))
+    if caller.get("pane_ident") and name.endswith("-" + str(caller["pane_ident"])):
+        return True
+    detected = caller.get("detected_sender")
+    if detected:
+        cid = corral_id_for_session(session)
+        if cid and cid == detected:
+            return True
+    return False
 
 
 # -- shared-library plan delegation -------------------------------------------

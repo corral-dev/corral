@@ -59,7 +59,7 @@ _RESOLVE_SCAN_LIMIT = 200  # show/share/context 按标识定位会话时的扫�
 # 有没有挂在 corral 托管里、界面关注态是等你 / 干活 / 未读，不必再多一次 show。
 # pid 体积小但多数为 null，不进精简集，需要时用 --fields 或 --live 取。
 DEFAULT_LIST_FIELDS = (
-    "ref", "id", "short_id", "corral_id", "runtime", "title", "status", "live", "keepalive", "attention", "mtime",
+    "ref", "id", "corral_id", "runtime", "title", "status", "live", "keepalive", "attention", "mtime",
     "cwd_display", "resumable", "resume_command", "last_user", "last_agent",
 )
 # search 的精简字段集在 list 基础上额外保留命中方式、命中字段和相关性得分，方便调用方理解排序
@@ -235,7 +235,8 @@ def _print_tsv(command: str, data: dict) -> None:
     print(header)
     sessions = data.get("sessions") or []
     for session in sessions:
-        ref = f"{session.get('runtime') or ''}:{session.get('id') or session.get('short_id') or ''}"
+        fallback_ref = f"{session.get('runtime') or ''}:{session.get('id') or session.get('short_id') or ''}"
+        ref = session.get("ref") or session.get("corral_id") or fallback_ref
         time_str = session.get("time")
         if not time_str and session.get("mtime"):
             time_str = format_message_time(session["mtime"])
@@ -447,12 +448,13 @@ def session_payload(session: dict, cache: dict, runtime=None, fields: list[str] 
     attention = session.get("attention_kind") or "none"
     if attention not in {"waiting", "working", "unread", "none"}:
         attention = "none"
+    cid = corral_id_for_session(session)
     payload = {
-        "ref": session_key(session),
+        "ref": cid or session_key(session),
         "runtime": session.get("source"),
         "id": session.get("id"),
         "short_id": session.get("short_id"),
-        "corral_id": corral_id_for_session(session),
+        "corral_id": cid,
         "title": title,
         "cwd": session.get("cwd") or "",
         "cwd_display": session.get("cwd_display") or "",
@@ -477,13 +479,14 @@ def session_payload(session: dict, cache: dict, runtime=None, fields: list[str] 
     return _apply_fields(payload, fields)
 
 
-def _match_sessions(sessions: list[dict], ident: str) -> list[dict]:
+def _match_sessions(sessions: list[dict], ident: str, *, raw_ref: str = "") -> list[dict]:
     return [
         s for s in sessions
-        if s.get("id") == ident
+        if (raw_ref and matches_corral_id(s, raw_ref))
+        or matches_corral_id(s, ident)
+        or s.get("id") == ident
         or str(s.get("id") or "").startswith(ident)
         or s.get("short_id") == ident
-        or matches_corral_id(s, ident)
     ]
 
 
@@ -549,17 +552,19 @@ def resolve_ref(registry, ref: str, limit: int) -> dict:
     failures: dict[str, str] = {}
     if ":" in ref:
         runtime_id, _, ident = ref.partition(":")
+        runtime_id = runtime_id.strip().lower()
+        ident = ident.strip()
         try:
             runtime = registry.get(runtime_id)
         except LaunchError as exc:
             raise ApiError("not_found", f"未注册的运行时：{runtime_id}", EXIT_NOT_FOUND) from exc
-        matches = _match_sessions(runtime.scan_sessions(limit), ident)
+        matches = _match_sessions(runtime.scan_sessions(limit), ident, raw_ref=ref) if ident else []
     else:
         runtimes = list(registry)
         scanned, failures = _scan_runtimes(runtimes, limit)
         matches = []
         for runtime in runtimes:
-            matches.extend(_match_sessions(scanned[runtime.id], ref))
+            matches.extend(_match_sessions(scanned[runtime.id], ref, raw_ref=ref))
 
     if not matches:
         hint = "确认会话 ID 或前缀是否正确，可先用 corral search 或 corral list 查看"
@@ -575,12 +580,12 @@ def resolve_ref(registry, ref: str, limit: int) -> dict:
 
     exact = [
         s for s in matches
-        if s.get("id") == ref or session_key(s) == ref or matches_corral_id(s, ref)
+        if matches_corral_id(s, ref) or s.get("id") == ref or session_key(s) == ref
     ]
     if len(exact) == 1:
         return exact[0]
     if len(matches) > 1:
-        candidates = [session_key(s) for s in matches[:10]]
+        candidates = [corral_id_for_session(s) or session_key(s) for s in matches[:10]]
         raise ApiError(
             "ambiguous", f"会话标识存在多个候选：{ref}", EXIT_AMBIGUOUS,
             hint="使用更长的前缀或完整 runtime:id",
@@ -870,7 +875,7 @@ def cmd_peers(args, registry) -> dict:
     peers = []
     for runtime in runtimes:
         for session in scanned[runtime.id]:
-            ref = session_key(session)
+            ref = corral_id_for_session(session) or session_key(session)
             if is_shell_session(session) or not session.get("id") or ref == me:
                 continue
             if not session.get("live") and not (cutoff and (session.get("mtime") or 0) >= cutoff):
@@ -1570,23 +1575,24 @@ def cmd_plan_continue(args, registry) -> dict:
 
     session = resolve_ref(registry, args.session, args.limit)
     runtime = registry.get(str(session.get("source") or ""))
+    ref = corral_id_for_session(session) or session_key(session)
     try:
         plan = runtime.build_continue_plan(session, instruction)
     except LaunchError as exc:
         raise ApiError(
             "not_resumable", f"该会话无法生成续接计划：{exc}", EXIT_ERROR,
             hint="确认会话所属运行时支持带新指令的原生续接",
-            next_commands=[f"{_bin()} context {session_key(session)}"],
+            next_commands=[f"{_bin()} context {ref}"],
         ) from exc
     except Exception as exc:
         raise ApiError(
             "not_resumable", f"该会话无法生成续接计划：{exc}", EXIT_ERROR,
             hint="确认会话所属运行时支持带新指令的原生续接",
-            next_commands=[f"{_bin()} context {session_key(session)}"],
+            next_commands=[f"{_bin()} context {ref}"],
         ) from exc
 
     return _ok({
-        "session_ref": session_key(session),
+        "session_ref": ref,
         "runtime": runtime.id,
         "id": session.get("id"),
         "cwd": session.get("cwd") or "",
@@ -1813,7 +1819,7 @@ COMMANDS = [
             "runtime": "运行时标识（claude / codex / opencode / cursor / pi / antigravity）",
             "id": "会话完整 ID",
             "short_id": "会话短 ID（前 8 位）",
-            "corral_id": "Corral 无状态短 ID（2 位运行时前缀 + 6 位 Crockford Base32）",
+            "corral_id": "Corral 统一无状态会话 ID（<runtime>:<8 位 Crockford Base32>，与 ref 一致）",
             "title": "会话标题（缓存的生成标题或本地兜底标题，不触发新生成）",
             "cwd": "原会话工作目录绝对路径",
             "cwd_display": "工作目录的展示形式（可能是缩短路径）",

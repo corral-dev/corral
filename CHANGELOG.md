@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.8
+
+### English
+
+- Unify session references onto the compact `<runtime>:<8-char>` format across the CLI, TUI, and remote API, while accepting full native session IDs seamlessly.
+- Refresh the capability guide and README showcases for live terminal handoff, prompt jumping, A2A coordination, and usage quotas.
+
+### 简体中文
+
+- 将 CLI、终端界面与远程接口的会话引用统一为简洁的 `<runtime>:<8位短码>` 格式，同时无缝兼容完整原生会话 ID。
+- 更新能力总览与 README 演示截图，完整展示实时终端接力、历史提问跳转、多助手协作与用量限额。
+
 ## 1.0.7
 
 ### English

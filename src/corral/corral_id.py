@@ -1,45 +1,20 @@
-"""Stateless short Corral session IDs (<2-char runtime prefix><6-char Crockford Base32>)."""
+"""Stateless unified Corral session IDs (<runtime>:<8-char Crockford Base32>)."""
 
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Mapping
 
 CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 _CROCKFORD_NORMALIZE = str.maketrans({"i": "1", "l": "1", "o": "0"})
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-
-# Explicit 2-character prefixes per runtime so claude/codex/cursor remain distinct.
-RUNTIME_PREFIXES: dict[str, str] = {
-    "claude": "cc",
-    "codex": "cx",
-    "opencode": "oc",
-    "cursor": "cu",
-    "pi": "pi",
-    "antigravity": "ag",
-    "kimi": "km",
-}
-
-
-def runtime_prefix(runtime_id: str | None) -> str:
-    """Return the fixed 2-character lowercase prefix for ``runtime_id``."""
-    rt = str(runtime_id or "").strip().lower()
-    if rt in RUNTIME_PREFIXES:
-        return RUNTIME_PREFIXES[rt]
-    cleaned = _NON_ALNUM_RE.sub("", rt)
-    if len(cleaned) >= 2:
-        return cleaned[:2]
-    if len(cleaned) == 1:
-        return f"{cleaned}x"
-    return "un"
+CORRAL_ID_SUFFIX_LEN = 8
 
 
 def derive_corral_id(runtime_id: str | None, session_id: str | None) -> str:
-    """Derive the deterministic 8-char Corral ID from ``(runtime_id, session_id)``.
+    """Derive the deterministic Corral ID (``<runtime>:<8-char Crockford Base32>``).
 
     Returns an empty string when either side is missing or ``runtime_id == "shell"``.
-    Uses the top 30 bits of SHA-256(``"<runtime>:<id>"``) encoded in lowercase
+    Uses the top 40 bits of SHA-256(``"<runtime>:<id>"``) encoded in lowercase
     Crockford Base32 so Python and Swift clients produce identical values offline.
     """
     rt = str(runtime_id or "").strip().lower()
@@ -47,12 +22,12 @@ def derive_corral_id(runtime_id: str | None, session_id: str | None) -> str:
     if not rt or not sid or rt == "shell":
         return ""
     digest = hashlib.sha256(f"{rt}:{sid}".encode()).digest()
-    value = int.from_bytes(digest[:4], "big") >> 2
+    value = int.from_bytes(digest[:5], "big")
     suffix = "".join(
         CROCKFORD_ALPHABET[(value >> shift) & 0x1F]
-        for shift in (25, 20, 15, 10, 5, 0)
+        for shift in (35, 30, 25, 20, 15, 10, 5, 0)
     )
-    return f"{runtime_prefix(rt)}{suffix}"
+    return f"{rt}:{suffix}"
 
 
 def corral_id_for_session(session: Mapping[str, object]) -> str:
@@ -71,12 +46,24 @@ def corral_id_for_session(session: Mapping[str, object]) -> str:
     )
 
 
+def _normalize_suffix(raw: str) -> str:
+    cleaned = raw.replace("-", "")
+    if len(cleaned) != CORRAL_ID_SUFFIX_LEN:
+        return cleaned
+    return cleaned.translate(_CROCKFORD_NORMALIZE)
+
+
 def normalize_corral_id(raw: str | None) -> str:
     """Normalize user input for Corral ID matching (lowercase, Crockford aliases)."""
-    text = str(raw or "").strip().lower().replace("-", "")
-    if len(text) != 8:
-        return text
-    return text[:2] + text[2:].translate(_CROCKFORD_NORMALIZE)
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    if ":" in text:
+        rt, _, suffix = text.partition(":")
+        rt = rt.strip()
+        norm_suffix = _normalize_suffix(suffix.strip())
+        return f"{rt}:{norm_suffix}" if rt and norm_suffix else ""
+    return _normalize_suffix(text)
 
 
 def matches_corral_id(session: Mapping[str, object], ident: str | None) -> bool:
@@ -85,4 +72,8 @@ def matches_corral_id(session: Mapping[str, object], ident: str | None) -> bool:
     if not cid:
         return False
     norm = normalize_corral_id(ident)
-    return bool(norm) and cid == norm
+    if not norm:
+        return False
+    if ":" in norm:
+        return cid == norm
+    return len(norm) == CORRAL_ID_SUFFIX_LEN and cid.partition(":")[2] == norm

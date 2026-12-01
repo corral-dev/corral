@@ -376,6 +376,11 @@ class AdmissionTests(unittest.TestCase):
         with mock.patch.object(control_cli, "resolve_target", side_effect=AssertionError("must not rescan")):
             retry = control_cli.cmd_submit(self._args(if_version=version), None)["data"]
             self.assertEqual(retry["run"]["run_id"], first["run"]["run_id"])
+            retry_cid = control_cli.cmd_submit(
+                self._args(target=first["run"]["session_ref"].upper(), if_version=version),
+                None,
+            )["data"]
+            self.assertEqual(retry_cid["run"]["run_id"], first["run"]["run_id"])
             with self.assertRaises(ControlError) as caught:
                 control_cli.cmd_submit(self._args(prompt="different", if_version=version), None)
             self.assertEqual(caught.exception.code, "idempotency_conflict")
@@ -906,14 +911,14 @@ class SupervisorReviewTests(unittest.TestCase):
         }
         run, _ = self.store.create("t", "k-lock", spec, initial)
         run_id = run["run_id"]
-        with control_worker.file_lock(self.store, "target:codex:fix-abc") as owned:
+        with control_worker.file_lock(self.store, "target:codex:r4b393rh") as owned:
             self.assertTrue(owned)
             with mock.patch("corral.embed.pane_liveness", return_value="alive"):
                 self.assertEqual(self._run_shared(run_id, hub, history_wait=30), 0)
         record = self.store.get(run_id)
         self.assertEqual(record["execution"], "unknown")
         self.assertEqual(record["error"]["code"], "target_locked")
-        self.assertFalse(control_worker.lock_held(self.store, "target:codex:fix-abc"))
+        self.assertFalse(control_worker.lock_held(self.store, "target:codex:r4b393rh"))
 
     def test_completion_waits_for_every_accepted_followup(self):
         run, _ = self.store.create("a", "kf", {"prompt": "x"}, {"delivery": "accepted", "execution": "running"})
@@ -1495,7 +1500,7 @@ class SupervisorReviewTests(unittest.TestCase):
         self.assertEqual(outcome.get("rc"), 0)
         record = self.store.get(run_id)
         self.assertEqual(record["execution"], "completed")
-        self.assertEqual(record["session_ref"], "claude:fix-det")
+        self.assertEqual(record["session_ref"], "claude:crhgcf5q")
         self.assertEqual(record["result"]["final_response"], "fresh detached done")
 
 

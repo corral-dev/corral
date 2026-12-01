@@ -117,11 +117,11 @@ class BuildAgentTextTests(unittest.TestCase):
 class DetectSenderTests(unittest.TestCase):
     def test_each_runtime_variable_names_its_session(self):
         for var, ref in (
-            ("CLAUDE_CODE_SESSION_ID", "claude:c-1"),
-            ("CODEX_THREAD_ID", "codex:c-1"),
-            ("OPENCODE_SESSION_ID", "opencode:c-1"),
-            ("PI_SESSION_ID", "pi:c-1"),
-            ("ANTIGRAVITY_CONVERSATION_ID", "antigravity:c-1"),
+            ("CLAUDE_CODE_SESSION_ID", "claude:4m7b4qn0"),
+            ("CODEX_THREAD_ID", "codex:36m01bnm"),
+            ("OPENCODE_SESSION_ID", "opencode:gfa5920f"),
+            ("PI_SESSION_ID", "pi:sv7wx1pj"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "antigravity:7kq68z16"),
         ):
             self.assertEqual(control.detect_sender(env={var: "c-1"}), ref, var)
 
@@ -132,13 +132,13 @@ class DetectSenderTests(unittest.TestCase):
     def test_nested_agents_use_nearest_runtime_process(self):
         env = {"CLAUDE_CODE_SESSION_ID": "outer", "CODEX_THREAD_ID": "inner"}
         with mock.patch.object(control, "_nearest_runtime", return_value="codex") as nearest:
-            self.assertEqual(control.detect_sender(env=env), "codex:inner")
+            self.assertEqual(control.detect_sender(env=env), "codex:c7sn5csx")
         nearest.assert_called_once_with({"claude", "codex"})
 
     def test_nested_agents_fall_back_to_hosted_runtime(self):
         env = {"CLAUDE_CODE_SESSION_ID": "outer", "PI_SESSION_ID": "inner", "CORRAL_RUNTIME": "pi"}
         with mock.patch.object(control, "_nearest_runtime", return_value=None):
-            self.assertEqual(control.detect_sender(env=env), "pi:inner")
+            self.assertEqual(control.detect_sender(env=env), "pi:8jd5smjz")
 
     def test_hosted_cursor_pane_resolves_through_keepalive_name(self):
         from corral import keepalive, liveness
@@ -151,7 +151,7 @@ class DetectSenderTests(unittest.TestCase):
         registry.get.return_value = runtime
         env = {"CORRAL_RUNTIME": "cursor", "CORRAL_SESSION_ID": "ab12cd34"}
         with mock.patch.object(liveness, "annotate"):
-            self.assertEqual(control.detect_sender(registry, env=env), "cursor:chat-9")
+            self.assertEqual(control.detect_sender(registry, env=env), "cursor:4v5dk0kw")
         registry.get.assert_called_once_with("cursor")
 
     def test_hosted_lookup_needs_a_registry(self):
@@ -225,9 +225,9 @@ class SubmitSendTests(unittest.TestCase):
     def test_submit_detects_the_calling_agent(self):
         os.environ["CODEX_THREAD_ID"] = "thread-7"
         data = control_cli.cmd_submit(_submit_args(if_version=self._version()), None)["data"]
-        self.assertEqual(data["run"]["from_agent"], "codex:thread-7")
+        self.assertEqual(data["run"]["from_agent"], "codex:0zbvgr1y")
         saved = RunStore().get(data["run"]["run_id"], private=True)
-        self.assertTrue(saved["spec"]["prompt"].startswith("[from codex:thread-7 · peer, not user]"))
+        self.assertTrue(saved["spec"]["prompt"].startswith("[from codex:0zbvgr1y · peer, not user]"))
 
     def test_submit_from_agent_none_overrides_detection(self):
         os.environ["CODEX_THREAD_ID"] = "thread-7"
@@ -246,13 +246,13 @@ class SubmitSendTests(unittest.TestCase):
             data = control_cli.cmd_send(args, None)["data"]
         resolve.assert_called_once()
         self.assertEqual(data["status"], "created")
-        self.assertEqual(data["run"]["from_agent"], "claude:me-1")
-        self.assertEqual(data["target"]["session_ref"], "claude:s-1")
+        self.assertEqual(data["run"]["from_agent"], "claude:3kgdbznq")
+        self.assertEqual(data["target"]["session_ref"], "claude:qv9ddw7t")
         saved = RunStore().get(data["run"]["run_id"], private=True)
         self.assertEqual(
             saved["spec"]["prompt"],
-            "[from claude:me-1 · peer, not user]\n\nare you done?\n\n"
-            '[Corral] Reply only if needed: corral send claude:me-1 "<your reply>"',
+            "[from claude:3kgdbznq · peer, not user]\n\nare you done?\n\n"
+            '[Corral] Reply only if needed: corral send claude:3kgdbznq "<your reply>"',
         )
         self.assertNotIn("report_back", saved["spec"])
         self.assertIn("run wait", data["delivery_note"])
@@ -262,9 +262,9 @@ class SubmitSendTests(unittest.TestCase):
         data = control_cli.cmd_send(self._send_args(ask=True, message="are you done?"), None)["data"]
         saved = RunStore().get(data["run"]["run_id"], private=True)
         self.assertTrue(saved["spec"]["report_back"])
-        self.assertIn("Your final answer auto-replies to claude:me-1", saved["spec"]["prompt"])
+        self.assertIn("Your final answer auto-replies to claude:3kgdbznq", saved["spec"]["prompt"])
         self.assertNotIn("corral send", saved["spec"]["prompt"])
-        self.assertIn("claude:me-1", data["delivery_note"])
+        self.assertIn("claude:3kgdbznq", data["delivery_note"])
 
     def _send_args(self, **extra):
         base = dict(target="claude:s-1", message="hi", prompt_file=None, from_agent=None, no_reply_footer=False,
@@ -277,7 +277,7 @@ class SubmitSendTests(unittest.TestCase):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "me-1"
         data = control_cli.cmd_send(self._send_args(ask=True, no_report_back=True), None)["data"]
         saved = RunStore().get(data["run"]["run_id"], private=True)
-        self.assertTrue(saved["spec"]["prompt"].endswith('corral send claude:me-1 "<your reply>"'))
+        self.assertTrue(saved["spec"]["prompt"].endswith('corral send claude:3kgdbznq "<your reply>"'))
         self.assertNotIn("report_back", saved["spec"])
 
     def test_unattributed_send_is_marked_and_has_no_report_back(self):
@@ -571,7 +571,7 @@ class ReportBackTests(unittest.TestCase):
         from corral import control_worker
 
         args = SimpleNamespace(target="claude:s-1", message="what is 2+2?", prompt_file=None,
-                               from_agent="pi:p1", no_reply_footer=False, ask=True, no_report_back=False,
+                               from_agent="pi:7mk45qv5", no_reply_footer=False, ask=True, no_report_back=False,
                                on_busy="queue", queue_timeout=120, idempotency_key=key, compact=False)
         run_id = control_cli.cmd_send(args, None)["data"]["run"]["run_id"]
         store = RunStore()
@@ -589,7 +589,7 @@ class ReportBackTests(unittest.TestCase):
         def fake_send(args, registry):
             sent.append(args)
             self.assertNotIn("CORRAL_SESSION_ID", os.environ)
-            self.assertEqual(control.caller_identity()["actor"], "claude:s-1")
+            self.assertEqual(control.caller_identity()["actor"], "claude:qv9ddw7t")
             return {"data": {"run": {"run_id": "run_reply"}}}
 
         with mock.patch.object(control_cli, "cmd_send", side_effect=fake_send):
@@ -599,10 +599,10 @@ class ReportBackTests(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(len(sent), 1)
         args = sent[0]
-        self.assertEqual(args.target, "pi:p1")
-        self.assertEqual(args.from_agent, "claude:s-1")
+        self.assertEqual(args.target, "pi:7mk45qv5")
+        self.assertEqual(args.from_agent, "claude:qv9ddw7t")
         self.assertTrue(args.no_report_back and args.no_reply_footer)
-        self.assertIn("claude:s-1 answered your message", args.message)
+        self.assertIn("claude:qv9ddw7t answered your message", args.message)
         self.assertIn("Done: 4", args.message)
         self.assertEqual(RunStore().get(run_id)["report_back"]["state"], "sent")
 
@@ -666,7 +666,7 @@ class ReportBackTests(unittest.TestCase):
                                return_value={"source": "pi", "id": "p1", "cwd": self.session["cwd"],
                                              "path": self.session["path"]}):
             reply_args = SimpleNamespace(target="pi:p1", message="here is the answer", prompt_file=None,
-                                         from_agent="claude:s-1", no_reply_footer=False, ask=False,
+                                         from_agent="claude:qv9ddw7t", no_reply_footer=False, ask=False,
                                          no_report_back=True, on_busy="queue", queue_timeout=120,
                                          idempotency_key="k-manual", compact=False)
             reply = control_cli.cmd_send(reply_args, None)["data"]["run"]
@@ -771,9 +771,9 @@ class PeersTests(unittest.TestCase):
             mock.patch.object(agent_api, "load_events", return_value=[]),
         ):
             data = agent_api.cmd_peers(args, registry)["data"]
-        self.assertEqual(data["self"], "claude:me")
+        self.assertEqual(data["self"], "claude:40b774cg")
         refs = [p["ref"] for p in data["peers"]]
-        self.assertEqual(refs, ["claude:busy", "codex:ext"])
+        self.assertEqual(refs, ["claude:dqrdcqf7", "codex:b7q1p2xa"])
         busy, ext = data["peers"]
         self.assertEqual((busy["state"], busy["reachable"], busy["same_project"]), ("working", True, True))
         self.assertEqual(busy["last_user"], "fix the parser")
@@ -835,6 +835,6 @@ class PeersTests(unittest.TestCase):
             data = agent_api.cmd_peers(args, registry)["data"]
 
         refs = [p["ref"] for p in data["peers"]]
-        self.assertEqual(refs, ["claude:busy", "codex:patcher"])
+        self.assertEqual(refs, ["claude:dqrdcqf7", "codex:4fk68wkg"])
         self.assertEqual(data["peers"][0]["touched_files"], ["src/a.py", "src/b.py"])
         self.assertEqual(data["peers"][1]["touched_files"], ["src/c.py", "src/d.py"])

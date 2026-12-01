@@ -2,7 +2,7 @@
 
 ## Search, list, and export details
 
-- **`--compact` vs `--fields`**: `--compact` uses unindented JSON and trims `list`/`search`/`show` to common fields (`ref`, `id`, `short_id`, `corral_id`, `runtime`, `title`, `status`, `live`, `keepalive`, `attention`, `mtime`, `cwd_display`, `resumable`, `resume_command`, `last_user`, `last_agent`). Note that `cwd`, `pid`, and `initiated_by` are omitted by `--compact` unless requested explicitly with `--fields cwd,pid,...` (unknown fields exit `2` and list valid names).
+- **`--compact` vs `--fields`**: `--compact` uses unindented JSON and trims `list`/`search`/`show` to common fields (`ref`, `id`, `corral_id`, `runtime`, `title`, `status`, `live`, `keepalive`, `attention`, `mtime`, `cwd_display`, `resumable`, `resume_command`, `last_user`, `last_agent`). Note that `cwd`, `pid`, `short_id`, and `initiated_by` are omitted by `--compact` unless requested explicitly with `--fields cwd,pid,...` (unknown fields exit `2` and list valid names).
 - **Zero-hit coverage**: A search result with `count=0` only proves no hit when `scanned > 0` and `potentially_limited == false` (`truncated_runtimes` empty, `failed_runtimes` empty, `history_read_failures` empty). `matched == 0` includes suggested `next_commands`.
 - **`share` and `export` with `--out`**: Writing to a file defaults to **JSONL** (even if the filename ends in `.json`):
   - `corral share <ref> --out /tmp/t.jsonl`: line 1 is `{"type": "session_meta", ...}`, followed by one event per line (`user_message`, `assistant_message`, `thinking`, `tool_call`, `tool_result`). Pass `--json` (or `--format json`) to write a single JSON envelope instead.

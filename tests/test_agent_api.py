@@ -523,7 +523,7 @@ class AgentApiTests(unittest.TestCase):
         result = agent_api.cmd_plan_continue(args, self.registry)
         data = result["data"]
 
-        self.assertEqual(data["session_ref"], f"fake:{self.session['id']}")
+        self.assertEqual(data["session_ref"], "fake:g634xpgx")
         self.assertEqual(data["runtime"], "fake")
         self.assertEqual(data["cwd"], "/tmp/weather-app")
         self.assertEqual(data["capabilities"]["execution"], "external_only")
@@ -928,7 +928,7 @@ class AgentFriendlyContractTests(unittest.TestCase):
             self.assertEqual(rc, agent_api.EXIT_OK)
             lines = buf.getvalue().strip().splitlines()
             self.assertEqual(lines[0], "ref\ttime\tstatus\tattention\tcwd\ttitle")
-            self.assertTrue(lines[1].startswith("fake:aaaa1111-full\t"))
+            self.assertTrue(lines[1].startswith("fake:qeg83j7q\t"))
             self.assertIn("\tdone\t", lines[1])
             self.assertTrue(lines[1].endswith("\t~/proj\tAlpha task"))
             self.assertTrue(lines[-1].startswith("# returned=1 matched=1 "))
@@ -1074,7 +1074,7 @@ class AgentFriendlyContractTests(unittest.TestCase):
                 rc = agent_api.dispatch(["list", "-n", "1", "--json", "--compact"])
             self.assertEqual(rc, agent_api.EXIT_OK)
             list_data = json.loads(buf.getvalue())["data"]
-            self.assertEqual(list_data["sessions"][0]["ref"], "fake:aaaa1111-0000-0000-0000-000000000000")
+            self.assertEqual(list_data["sessions"][0]["ref"], "fake:g634xpgx")
 
             # share --max-chars and --format tsv
             buf_s = io.StringIO()
@@ -1083,7 +1083,7 @@ class AgentFriendlyContractTests(unittest.TestCase):
             self.assertEqual(rc_s, agent_api.EXIT_OK)
             tsv_lines = buf_s.getvalue().strip().splitlines()
             self.assertEqual(tsv_lines[0], "seq\ttype\tname\tstatus\tsummary")
-            self.assertTrue(tsv_lines[-1].startswith("# returned=2 total=3 ref=fake:aaaa1111"))
+            self.assertTrue(tsv_lines[-1].startswith("# returned=2 total=3 ref=fake:g634xpgx"))
 
             # share --max-chars JSON keeps events truncated cleanly
             buf_j = io.StringIO()

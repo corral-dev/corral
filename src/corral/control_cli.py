@@ -677,7 +677,15 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
     existing = store.find(key)
     if existing is not None:
         saved = store.get(existing["run_id"], private=True)
-        spec = {**saved["spec"], "session_ref": args.target, "prompt": send_text,
+        saved_ref = saved["spec"].get("session_ref")
+        retry_ref = args.target
+        if saved_ref and args.target != saved_ref and ":" in str(args.target or ""):
+            from corral.corral_id import derive_corral_id, normalize_corral_id
+
+            rt, _, ident = str(args.target).partition(":")
+            if derive_corral_id(rt, ident) == saved_ref or normalize_corral_id(args.target) == saved_ref:
+                retry_ref = saved_ref
+        spec = {**saved["spec"], "session_ref": retry_ref, "prompt": send_text,
                 "on_busy": args.on_busy, "queue_timeout": effective_timeout, "caller": caller,
                 "task_ref": getattr(args, "task_ref", None)}
         if from_agent is not None:
@@ -1166,7 +1174,14 @@ def cmd_list(args, registry) -> dict:
     actor = caller_identity()["actor"] if args.mine else None
     records = store.recent(max(1, min(args.top, 200)) if not args.target else 10_000, actor)
     if args.target:
-        records = [r for r in records if r.get("session_ref") == args.target][: max(1, min(args.top, 200))]
+        from corral.corral_id import normalize_corral_id
+
+        norm_target = normalize_corral_id(args.target)
+        records = [
+            r for r in records
+            if r.get("session_ref") == args.target
+            or (norm_target and str(r.get("session_ref") or "").lower() == norm_target)
+        ][: max(1, min(args.top, 200))]
     if args.active:
         records = [r for r in records if r.get("execution") not in SETTLED]
     runs = [public_run(store, r, compact=True) for r in records]

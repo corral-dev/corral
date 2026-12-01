@@ -264,7 +264,7 @@ class A2AControlTests(unittest.TestCase):
             ), None)["data"]
             saved = self.store.get(data["run"]["run_id"], private=True)
             self.assertEqual(saved["spec"]["queue_timeout"], 120)
-            self.assertEqual(saved["actor"], "codex:bypass-1")
+            self.assertEqual(saved["actor"], "codex:0sfc6whe")
 
             for idx in range(control_cli.MAX_A2A_ACTOR_RUNS - 1):
                 other = {"source": "claude", "id": f"t-{idx}", "cwd": self.tmp.name,
@@ -286,7 +286,7 @@ class A2AControlTests(unittest.TestCase):
             self.assertEqual(quota_err.exception.details["quota"], "sender")
 
     def test_send_with_on_busy_reject_fails_synchronously_when_target_run_active(self):
-        self._run("active", target="claude:target")
+        self._run("active", target="claude:02p11vey")
         session = {"source": "claude", "id": "target", "cwd": self.tmp.name,
                    "path": str(Path(self.tmp.name) / "h.jsonl")}
         with (

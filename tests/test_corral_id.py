@@ -13,8 +13,8 @@ from textual.widgets import ListView
 import corral
 from corral import agent_api, display, scan_index, scan_worker, titles
 from corral.corral_id import (
+    CORRAL_ID_SUFFIX_LEN,
     CROCKFORD_ALPHABET,
-    RUNTIME_PREFIXES,
     corral_id_for_session,
     derive_corral_id,
     matches_corral_id,
@@ -67,20 +67,19 @@ async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
 
 
 class CorralIDUnitTests(unittest.TestCase):
-    def test_all_registered_runtimes_have_unique_two_char_prefixes(self) -> None:
+    def test_all_registered_runtimes_use_canonical_runtime_prefix(self) -> None:
         registry = default_registry()
-        prefixes: dict[str, str] = {}
         for runtime in registry:
-            self.assertIn(runtime.id, RUNTIME_PREFIXES)
-            prefix = RUNTIME_PREFIXES[runtime.id]
-            self.assertEqual(len(prefix), 2)
-            self.assertTrue(prefix.isalnum() and prefix.islower())
-            self.assertNotIn(prefix, prefixes, f"duplicate prefix {prefix} for {runtime.id}")
-            prefixes[prefix] = runtime.id
+            cid = derive_corral_id(runtime.id, "sample-session-1")
+            rt, sep, suffix = cid.partition(":")
+            self.assertEqual(sep, ":")
+            self.assertEqual(rt, runtime.id)
+            self.assertEqual(len(suffix), CORRAL_ID_SUFFIX_LEN)
+            self.assertTrue(all(ch in CROCKFORD_ALPHABET for ch in suffix), cid)
 
     def test_derive_corral_id_format_and_golden_vectors(self) -> None:
         # Cross-platform deterministic vectors verified identically in Swift tests:
-        # SHA-256("<runtime>:<id>") top 30 bits -> 6-char Crockford Base32.
+        # SHA-256("<runtime>:<id>") top 40 bits -> <runtime>:<8-char Crockford Base32>.
         for rt, sid in (
             ("claude", "631fad3d-fc68-43cf-9342-7b0f33af7a65"),
             ("codex", "01a1f6f7-9984-7d01-b4be-448733344368"),
@@ -90,9 +89,11 @@ class CorralIDUnitTests(unittest.TestCase):
             ("antigravity", "631fad3d-fc68-43cf-9342-7b0f33af7a65"),
         ):
             cid = derive_corral_id(rt, sid)
-            self.assertEqual(len(cid), 8)
-            self.assertEqual(cid[:2], RUNTIME_PREFIXES[rt])
-            self.assertTrue(all(ch in CROCKFORD_ALPHABET for ch in cid[2:]), cid)
+            prefix, sep, suffix = cid.partition(":")
+            self.assertEqual(sep, ":")
+            self.assertEqual(prefix, rt)
+            self.assertEqual(len(suffix), CORRAL_ID_SUFFIX_LEN)
+            self.assertTrue(all(ch in CROCKFORD_ALPHABET for ch in suffix), cid)
 
         # Distinct runtimes with identical native UUID get distinct prefixes and hashes.
         self.assertNotEqual(
@@ -102,24 +103,24 @@ class CorralIDUnitTests(unittest.TestCase):
         # Golden exact values (must match Swift CorralIDTests).
         self.assertEqual(
             derive_corral_id("claude", "631fad3d-fc68-43cf-9342-7b0f33af7a65"),
-            "ccm7k4bh",
+            "claude:m7k4bhmg",
         )
         self.assertEqual(
             derive_corral_id("codex", "01a1f6f7-9984-7d01-b4be-448733344368"),
-            "cxqfmcyc",
+            "codex:qfmcycty",
         )
         self.assertEqual(
             derive_corral_id("opencode", "ses_e1b32bb81ffeQnwYXQn4f81uS0"),
-            "oc59w4me",
+            "opencode:59w4meaa",
         )
         self.assertEqual(
             derive_corral_id("cursor", "6a994179-fc25-4eb6-aa19-bf2ff2495e29"),
-            "cuckt8av",
+            "cursor:ckt8avss",
         )
-        self.assertEqual(derive_corral_id("pi", "7463b1e8"), "pix5t1pk")
+        self.assertEqual(derive_corral_id("pi", "7463b1e8"), "pi:x5t1pkyd")
         self.assertEqual(
             derive_corral_id("antigravity", "631fad3d-fc68-43cf-9342-7b0f33af7a65"),
-            "agcyqkzn",
+            "antigravity:cyqkzn7w",
         )
 
     def test_empty_shell_and_provisional_sessions_return_empty(self) -> None:
@@ -138,16 +139,20 @@ class CorralIDUnitTests(unittest.TestCase):
     def test_normalization_and_matching(self) -> None:
         session = {"source": "claude", "id": "631fad3d-fc68-43cf-9342-7b0f33af7a65"}
         cid = corral_id_for_session(session)
-        self.assertEqual(cid, "ccm7k4bh")
+        self.assertEqual(cid, "claude:m7k4bhmg")
         self.assertTrue(matches_corral_id(session, cid.upper()))
-        self.assertTrue(matches_corral_id(session, f"{cid[:2]}-{cid[2:].upper()}"))
+        rt, _, suffix = cid.partition(":")
+        self.assertTrue(matches_corral_id(session, f"{rt}:{suffix[:4]}-{suffix[4:].upper()}"))
+        self.assertTrue(matches_corral_id(session, suffix))
         # Crockford alias normalization on suffix ('i'/'l' -> '1', 'o' -> '0')
         pi_session = {"source": "pi", "id": "7463b1e8"}
         pi_cid = corral_id_for_session(pi_session)
-        self.assertEqual(pi_cid, "pix5t1pk")
-        aliased = pi_cid[:2] + pi_cid[2:].replace("1", "l")
+        self.assertEqual(pi_cid, "pi:x5t1pkyd")
+        pi_rt, _, pi_suffix = pi_cid.partition(":")
+        aliased = f"{pi_rt}:{pi_suffix.replace('1', 'l')}"
         self.assertEqual(normalize_corral_id(aliased), pi_cid)
         self.assertTrue(matches_corral_id(pi_session, aliased))
+        self.assertTrue(matches_corral_id(pi_session, pi_suffix.replace("1", "l")))
 
     def test_display_query_filter_matches_corral_id(self) -> None:
         s1 = {
@@ -198,9 +203,16 @@ class CorralIDApiAndRemoteTests(unittest.TestCase):
             registry,
         )
         self.assertEqual(list_res["data"]["sessions"][0]["corral_id"], expected_cid)
+        self.assertEqual(list_res["data"]["sessions"][0]["ref"], expected_cid)
 
         resolved = agent_api.resolve_ref(registry, expected_cid.upper(), 50)
         self.assertEqual(resolved["id"], sid)
+
+        from corral import control
+
+        target = control.resolve_target(registry, expected_cid)
+        self.assertEqual(target["id"], sid)
+        self.assertEqual(control.target_payload(target)["session_ref"], expected_cid)
 
         search_res = agent_api.cmd_search(
             SimpleNamespace(
@@ -242,8 +254,9 @@ class CorralIDApiAndRemoteTests(unittest.TestCase):
                 hub = SessionHub(scan_limit=10)
                 try:
                     payload = hub.session_payload(session)
-                    self.assertEqual(payload["corral_id"], "ccm7k4bh")
-                    self.assertTrue(hub._session_matches(session, None, "ccm7k4bh"))
+                    self.assertEqual(payload["corral_id"], "claude:m7k4bhmg")
+                    self.assertTrue(hub._session_matches(session, None, "claude:m7k4bhmg"))
+                    self.assertTrue(hub._session_matches(session, None, "m7k4bhmg"))
                     self.assertEqual(
                         hub.session_payload({**session, "provisional": True})["corral_id"],
                         "",
@@ -286,9 +299,9 @@ class CorralIDTuiTests(unittest.IsolatedAsyncioTestCase):
             choices = app.screen._choices
             idx = next(i for i, c in enumerate(choices) if c.id == COPY_CORRAL_ID_CHOICE)
             self.assertTrue(choices[idx].available)
-            self.assertEqual(choices[idx].action_text, "ccm7k4bh")
+            self.assertEqual(choices[idx].action_text, "claude:m7k4bhmg")
             app.screen.query_one(ListView).index = app.screen.row_for_choice(idx)
             await pilot.press("enter")
             await _wait_until(lambda: bool(app._clipboard))
-            self.assertEqual(app._clipboard, "ccm7k4bh")
+            self.assertEqual(app._clipboard, "claude:m7k4bhmg")
             self.assertEqual(type(app.screen).__name__, "MainScreen")
