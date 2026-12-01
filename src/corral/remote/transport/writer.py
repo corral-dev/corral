@@ -54,8 +54,16 @@ LANE_MAX_BYTES = CHANNEL_MAX_BYTES + 4 * 1024 * 1024
 LANE_MAX_FRAMES = 256
 AGGREGATE_MAX_BYTES = 32 * 1024 * 1024
 AGGREGATE_MAX_FRAMES = 512
-# A stuck physical send must not hold the shared transport budget forever.
+# A stuck physical send must not hold the shared transport budget forever. A slow
+# peer is not stuck: only a send that stops draining its write buffer is retired.
+_SEND_STALL_SECONDS = 20.0
+# Blind fallback for sockets without transport introspection; real WebSocket
+# connections report write-buffer progress and use `_SEND_STALL_SECONDS`.
 _SEND_TIMEOUT = 60.0
+_SEND_MAX_SECONDS = 600.0
+_SEND_POLL_SECONDS = 1.0
+# A late wakeup means the host itself was busy, which says nothing about the peer.
+_SEND_LOOP_LAG_SECONDS = 5.0
 _SEND_CLOSE_TIMEOUT = 5.0
 
 
@@ -399,17 +407,19 @@ class LaneWriter:
         close_task: asyncio.Task | None = None
         cancel_timer: asyncio.TimerHandle | None = None
 
-        def expire() -> None:
+        def expire(reason: str) -> None:
             nonlocal expired, close_task, cancel_timer
+            if expired:
+                return
             expired = True
             try:
-                self._fail_lane(TimeoutError("physical socket send timed out"))
+                self._fail_lane(TimeoutError(reason))
             finally:
                 # Close this exact socket even if the transport replaced it.
                 close_task = loop.create_task(self._close_stalled_socket(socket))
                 cancel_timer = loop.call_later(_SEND_CLOSE_TIMEOUT + 0.1, task.cancel)
 
-        timer = loop.call_later(_SEND_TIMEOUT, expire)
+        watchdog = loop.create_task(self._watch_send(socket, expire))
         try:
             try:
                 await socket.send(frame)
@@ -420,11 +430,54 @@ class LaneWriter:
             if expired:
                 raise DestinationReset("send_timeout")
         finally:
-            timer.cancel()
+            watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog
             if cancel_timer is not None:
                 cancel_timer.cancel()
             if close_task is not None:
                 await close_task
+
+    async def _watch_send(self, socket, expire: Callable[[str], None]) -> None:
+        """Retire a send that stops draining, keeping slow-but-moving peers alive."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        last_progress = started
+        buffered = self._write_buffer_size(socket)
+        while True:
+            now = loop.time()
+            if now - started >= _SEND_MAX_SECONDS:
+                expire("physical socket send exceeded its deadline")
+                return
+            # Without transport introspection the whole send is one blind window.
+            window = _SEND_STALL_SECONDS if buffered is not None else _SEND_TIMEOUT
+            remaining = window - (now - last_progress)
+            if remaining <= 0:
+                expire("physical socket send stalled")
+                return
+            delay = min(_SEND_POLL_SECONDS, remaining)
+            scheduled = loop.time()
+            await asyncio.sleep(delay)
+            resumed = loop.time()
+            if resumed - scheduled - delay > _SEND_LOOP_LAG_SECONDS:
+                # The loop was blocked: restart the window instead of blaming the socket.
+                buffered, last_progress = self._write_buffer_size(socket), resumed
+                continue
+            current = self._write_buffer_size(socket)
+            if current is not None and current != buffered:
+                buffered, last_progress = current, loop.time()
+
+    @staticmethod
+    def _write_buffer_size(socket) -> int | None:
+        """Bytes still queued by the asyncio transport, or None when uninspectable."""
+        transport = getattr(socket, "transport", None)
+        getter = getattr(transport, "get_write_buffer_size", None)
+        if getter is None:
+            return None
+        try:
+            return int(getter())
+        except Exception:
+            return None
 
     @staticmethod
     async def _close_stalled_socket(socket) -> None:

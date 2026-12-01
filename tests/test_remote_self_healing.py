@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -27,6 +28,37 @@ class _StalledSocket:
         self.started.set()
         try:
             await self.release.wait()
+        finally:
+            self.finished.set()
+
+    async def close(self) -> None:
+        self.closed.set()
+
+
+class _BacklogSocket:
+    """Socket whose transport exposes write-buffer progress, or the lack of it."""
+
+    def __init__(self, buffered: int, drain_per_step: int, steps: int, step: float) -> None:
+        self.transport = self
+        self.buffered = buffered
+        self.drain_per_step = drain_per_step
+        self.steps = steps
+        self.step = step
+        self.started = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.closed = asyncio.Event()
+
+    def get_write_buffer_size(self) -> int:
+        return self.buffered
+
+    async def send(self, _frame: bytes) -> None:
+        self.started.set()
+        try:
+            for _ in range(self.steps):
+                if self.buffered <= 0:
+                    break
+                await asyncio.sleep(self.step)
+                self.buffered = max(0, self.buffered - self.drain_per_step)
         finally:
             self.finished.set()
 
@@ -75,6 +107,78 @@ class LaneRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(budget.pending_frames, 0)
             finally:
                 socket_conn.release.set()
+
+    async def test_send_without_drain_progress_is_retired(self) -> None:
+        budget = writer_mod.LaneBudget(max_bytes=32, max_frames=1)
+        socket_conn = _BacklogSocket(buffered=4096, drain_per_step=0, steps=40, step=0.02)
+        reset = asyncio.Event()
+        writer = writer_mod.LaneWriter(
+            asyncio.get_running_loop(), socket_conn, budget=budget,
+            on_lane_reset=lambda _reason: reset.set(),
+        )
+        with (
+            mock.patch.object(writer_mod, "_SEND_STALL_SECONDS", 0.05),
+            mock.patch.object(writer_mod, "_SEND_POLL_SECONDS", 0.01),
+            mock.patch.object(writer_mod, "_SEND_TIMEOUT", 5.0),
+            mock.patch.object(writer_mod, "_SEND_CLOSE_TIMEOUT", 0.05),
+            mock.patch.object(writer_mod.observe, "event"),
+        ):
+            self.assertTrue(writer.submit(b"a" * 32, b"stalled"))
+            await asyncio.wait_for(socket_conn.started.wait(), 1)
+            await asyncio.wait_for(reset.wait(), 1)
+            await asyncio.wait_for(_wait_for_budget_release(budget), 1)
+            self.assertTrue(socket_conn.closed.is_set())
+            self.assertEqual(budget.pending_frames, 0)
+
+    async def test_slow_but_draining_send_survives_the_stall_window(self) -> None:
+        """A slow link is not a stuck link: the window only counts time without progress."""
+        budget = writer_mod.LaneBudget(max_bytes=32, max_frames=1)
+        socket_conn = _BacklogSocket(buffered=4096, drain_per_step=256, steps=30, step=0.02)
+        reset = asyncio.Event()
+        writer = writer_mod.LaneWriter(
+            asyncio.get_running_loop(), socket_conn, budget=budget,
+            on_lane_reset=lambda _reason: reset.set(),
+        )
+        with (
+            mock.patch.object(writer_mod, "_SEND_STALL_SECONDS", 0.05),
+            mock.patch.object(writer_mod, "_SEND_POLL_SECONDS", 0.01),
+            mock.patch.object(writer_mod, "_SEND_TIMEOUT", 0.05),
+            mock.patch.object(writer_mod, "_SEND_CLOSE_TIMEOUT", 0.05),
+            mock.patch.object(writer_mod.observe, "event"),
+        ):
+            self.assertTrue(writer.submit(b"a" * 32, b"slow"))
+            await asyncio.wait_for(socket_conn.finished.wait(), 2)
+            await asyncio.wait_for(_wait_for_budget_release(budget), 2)
+            self.assertFalse(reset.is_set())
+            self.assertFalse(socket_conn.closed.is_set())
+            self.assertFalse(writer.closed)
+            self.assertEqual(budget.pending_frames, 0)
+
+
+    async def test_busy_event_loop_is_not_blamed_on_the_socket(self) -> None:
+        """A host stall must not retire a lane; only the socket's own idleness may."""
+        budget = writer_mod.LaneBudget(max_bytes=32, max_frames=1)
+        socket_conn = _BacklogSocket(buffered=4096, drain_per_step=0, steps=1000, step=0.01)
+        reset = asyncio.Event()
+        writer = writer_mod.LaneWriter(
+            asyncio.get_running_loop(), socket_conn, budget=budget,
+            on_lane_reset=lambda _reason: reset.set(),
+        )
+        with (
+            mock.patch.object(writer_mod, "_SEND_STALL_SECONDS", 0.2),
+            mock.patch.object(writer_mod, "_SEND_POLL_SECONDS", 0.02),
+            mock.patch.object(writer_mod, "_SEND_LOOP_LAG_SECONDS", 0.1),
+            mock.patch.object(writer_mod, "_SEND_CLOSE_TIMEOUT", 0.05),
+            mock.patch.object(writer_mod.observe, "event"),
+        ):
+            self.assertTrue(writer.submit(b"a" * 32, b"busy-host"))
+            await asyncio.wait_for(socket_conn.started.wait(), 1)
+            time.sleep(0.6)  # the whole event loop, watchdog included, is blocked
+            await asyncio.sleep(0.05)
+            self.assertFalse(reset.is_set(), "host stall was treated as a socket stall")
+            await asyncio.wait_for(reset.wait(), 2)
+            await asyncio.wait_for(_wait_for_budget_release(budget), 2)
+            self.assertEqual(budget.pending_frames, 0)
 
 
 class LocalListenerRecoveryTests(unittest.IsolatedAsyncioTestCase):
