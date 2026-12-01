@@ -31,9 +31,11 @@ macOS Homebrew 已装 cairo 时，cairocffi 仍可能报 ``no library called "ca
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,22 +47,31 @@ from unittest import mock
 os.environ.pop("NO_COLOR", None)
 os.environ.setdefault("COLORTERM", "truecolor")
 os.environ.setdefault("CORRAL_LANG", "en")
+# Homebrew cairo on macOS ships libcairo.2.dylib while cairocffi searches "cairo-2".
+# Re-exec once with a temporary symlink directory so running capture.py needs no shell env setup.
+_homebrew_lib = Path("/opt/homebrew/lib")
+_brew_cairo = _homebrew_lib / "libcairo.2.dylib"
+if sys.platform == "darwin" and _brew_cairo.is_file():
+    _existing_shim = os.environ.get("_CORRAL_CAIRO_SHIM_DIR")
+    if _existing_shim:
+        atexit.register(lambda p=_existing_shim: shutil.rmtree(p, ignore_errors=True))
+    else:
+        _shim_dir = tempfile.mkdtemp(prefix="corral-cairo-")
+        (Path(_shim_dir) / "libcairo-2.dylib").symlink_to(_brew_cairo)
+        for _key in ("DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            _cur = os.environ.get(_key, "")
+            os.environ[_key] = f"{_shim_dir}:{_homebrew_lib}" + (f":{_cur}" if _cur else "")
+        os.environ["_CORRAL_CAIRO_SHIM_DIR"] = _shim_dir
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
 # 侧边栏记忆（会话组/置顶/显隐）只读临时库，绝不读写机主真实 ~/.cache/corral。
 # 库路径认 CORRAL_CACHE_DIR > XDG > ~/.cache，且设了该变量时旧 JSON 迁移也只在
 # 这个目录里找，正好顺带隔离。
 _CAPTURE_CACHE_DIR = tempfile.mkdtemp(prefix="corral-capture-cache-")
+atexit.register(lambda p=_CAPTURE_CACHE_DIR: shutil.rmtree(p, ignore_errors=True))
 os.environ["CORRAL_CACHE_DIR"] = _CAPTURE_CACHE_DIR
 # 截图夹具不得认领本机保活 socket 里的真窗格，否则会把真实会话灌进 README。
 os.environ["CORRAL_ISOLATE_MANAGED_HOSTS"] = "1"
-# Homebrew cairo is outside uv's Python rpath; without this cairosvg raises OSError.
-_homebrew_lib = Path("/opt/homebrew/lib")
-if (_homebrew_lib / "libcairo.2.dylib").is_file():
-    for _key in ("DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
-        _cur = os.environ.get(_key, "")
-        if str(_homebrew_lib) not in _cur.split(":"):
-            os.environ[_key] = (
-                str(_homebrew_lib) if not _cur else f"{_homebrew_lib}:{_cur}"
-            )
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
