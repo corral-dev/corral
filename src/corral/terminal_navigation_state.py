@@ -1,15 +1,15 @@
 """Cross-process input ownership and frame epochs for native prompt navigation."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
-import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+
+from agent_session_control.terminal import PaneInputLock
 
 
 def _path(name: str, suffix: str) -> Path:
@@ -18,6 +18,15 @@ def _path(name: str, suffix: str) -> Path:
     root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     key = hashlib.sha256(json.dumps([*tmux_argv_for_session(name), name]).encode()).hexdigest()
     return root / "corral" / "terminal-navigation" / (key + suffix)
+
+
+def lock_path(name: str) -> str:
+    """该 pane 的跨进程输入锁文件。
+
+    路径与历史版本逐字相同（由 socket argv + 会话名哈希）：原地升级时旧进程
+    与新进程仍排在同一把锁上，不会出现两把锁同时写同一个输入框。
+    """
+    return str(_path(name, ".lock"))
 
 
 @dataclass(frozen=True)
@@ -70,33 +79,13 @@ def cancel(name: str) -> None:
         return
 
 
-class InputLock:
-    """A reentrant thread lock with one advisory process lock at its outer edge."""
+class InputLock(PaneInputLock):
+    """兼容导出：同一把咨询锁，实现由共享库提供（锁文件路径保持不变）。
+
+    升级期间仍在运行的旧版 Corral 进程持的是同名锁文件，新旧版本继续互斥。
+    业务代码走 `embed.input_transaction`（同一个后端锁对象），不再直接用它。
+    """
 
     def __init__(self, name: str):
-        path = _path(name, ".lock")
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        self._lock = threading.RLock()
-        self._depth = 0
+        super().__init__(lock_path(name))
 
-    def __enter__(self):
-        self._lock.acquire()
-        try:
-            if self._depth == 0:
-                fcntl.flock(self._fd, fcntl.LOCK_EX)
-            self._depth += 1
-            return self
-        except BaseException:
-            self._lock.release()
-            raise
-
-    def __exit__(self, *_):
-        self._depth -= 1
-        if self._depth == 0:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-        self._lock.release()
-
-    def __del__(self):
-        if hasattr(self, "_fd"):
-            os.close(self._fd)

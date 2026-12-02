@@ -64,6 +64,51 @@ Reusable ownership, recovery and reader-lifetime remedies are in the
 fixture confidentiality and failure/skip classification are in the
 [workspace environment guide](~/.config/agentsync/docs/AGENT_WORKSPACE_ENVIRONMENT_GUIDE.md#secret-safe-fixtures-and-external-run-limits).
 
+### Terminal input convergence (2026-12-02, owner-confirmed slice)
+
+The shared library's verified terminal input is now the actual production
+injection path; Corral no longer keeps a second tmux-input implementation.
+Scope was deliberately limited to generic terminal mechanics — no UI, relay,
+viewer, menu, naming or protocol change.
+
+| Concern | Owner after this slice |
+|---|---|
+| Paste, key send, injection-result classification (certain / uncertain / possibly delivered), tri-state liveness, per-pane cross-process input lock, per-call paste buffers | `agent_session_control.terminal` (single implementation) |
+| Corral's socket/naming, 1.5 s interactive call budget, existing pane lock file path | `src/corral/embed_terminal.py` (`ServerBinding` client attachment) |
+| Control-channel fast path, navigation cancellation, exit-capture buffers, composer/dialog guards, runtime-specific delivery (opencode API steer, antigravity checks), dead-binding resume policy, receipts, relay/viewer | Corral (unchanged) |
+
+The library gained one host-facing seam so this did not become a fork:
+`terminal.ServerBinding(socket, call_timeout, lock_path)` binds to the
+server Corral already owns instead of deriving an `asc-*` one, keeps the
+keystroke-path latency budget, and reuses Corral's existing per-pane lock
+file so an in-place upgrade never splits the lock namespace with a still
+running older build. It fabricates no ownership record and never adopts or
+kills Corral's panes. Consumed as the published immutable wheel
+`v0.1.5` (sha256 `5d06e6ad0207646f953d2c32fbe84d79c12947085d09fb5360995bca6cabbba4`),
+pinned in `scripts/control_dep.py` and `pyproject.toml`; no path or editable
+dependency.
+
+Deliberate behavior deltas, all from the shared implementation's verified
+rules: paste text travels through `load-buffer -` on stdin (it no longer
+appears in the process argv of each paste), and an authoritative
+"server gone" reply reads as `dead` rather than `unknown` (timeouts, missing
+tmux and unparseable failures stay `unknown`, and only certain failures such
+as `pane_gone` may trigger same-conversation resume).
+
+Verification: the library gate (Ruff, Pyrefly, full pytest, packaging and
+clean installs) with a real tmux server created outside the library and
+driven through the binding; Corral's `scripts/ci-test.py` (Ruff plus the
+complete unittest suite); and a real isolated-tmux smoke of the production
+path — paste plus submit reaching a disposable echo agent, two concurrent
+pastes landing intact, a dead pane classified as certain `pane_gone`, a
+paste timeout classified uncertain, and the tri-state liveness sequence
+(alive, session gone, server gone, timeout, no tmux). No user-hosted session
+was read, attached to or stopped.
+
+Known remaining duplication, intentionally outside this slice: the
+dialog/composer guards and runtime delivery policy stay in Corral; a later
+slice may converge the generic parts once their product rules are settled.
+
 ## 1. Requested outcome and ownership
 
 An agent reviewing code must be able to find the historical session responsible for

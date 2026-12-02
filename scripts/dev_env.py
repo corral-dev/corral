@@ -191,15 +191,16 @@ def _python_env(repo: Path) -> dict[str, str]:
     return env
 
 
-def _sesskit_pin() -> dict[str, str] | None:
-    pin_file = SCRIPT_ROOT / "scripts" / "sesskit_dep.py"
+def _read_dep_pin(dep_key: str) -> dict[str, str] | None:
+    """Read one canonical dependency pin from ``scripts/dep_pins.py``."""
+    pin_file = SCRIPT_ROOT / "scripts" / "dep_pins.py"
     if not pin_file.is_file():
         return None
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         result = subprocess.run(
-            [sys.executable, str(pin_file), "json"],
+            [sys.executable, str(pin_file), "json", "--dep", dep_key],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -218,40 +219,15 @@ def _sesskit_pin() -> dict[str, str] | None:
         "sha256": payload.get("wheel_sha256"),
     }
     return values if all(isinstance(value, str) and value for value in values.values()) else None
+
+
+def _sesskit_pin() -> dict[str, str] | None:
+    return _read_dep_pin("sesskit")
 
 
 def _control_pin() -> dict[str, str] | None:
-    """Read the agent-session-control pin; None until the coordinator publishes it.
-
-    Mirrors :func:`_sesskit_pin`. The incomplete pin (no URL/digest yet) is a
-    pending-publication state, never a fabricated artifact.
-    """
-    pin_file = SCRIPT_ROOT / "scripts" / "control_dep.py"
-    if not pin_file.is_file():
-        return None
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    try:
-        result = subprocess.run(
-            [sys.executable, str(pin_file), "json"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            timeout=10,
-            check=False,
-        )
-        payload = json.loads(result.stdout) if result.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    values = {
-        "version": payload.get("version"),
-        "url": payload.get("wheel_url"),
-        "sha256": payload.get("wheel_sha256"),
-    }
-    return values if all(isinstance(value, str) and value for value in values.values()) else None
+    """Read the agent-session-control pin; None until published."""
+    return _read_dep_pin("control")
 
 
 def _control_receipt_path(repo: Path) -> Path:

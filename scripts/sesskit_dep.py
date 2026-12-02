@@ -1,126 +1,62 @@
 #!/usr/bin/env python3
-"""Pinned SessKit install source shared by CI, install.sh, and Homebrew.
+"""Compatibility entrypoint for the canonical SessKit pin in ``dep_pins.py``."""
 
-SessKit is not on PyPI yet. Corral's pyproject keeps a plain version pin
-(``sesskit>=…``) so Homebrew offline installs stay valid; every pip path that
-cannot see a local editable checkout must install this GitHub Release artifact
-first (or alongside Corral).
-
-Bump VERSION / URLs / digests together when SessKit publishes a new release.
-"""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
-import urllib.request
+from pathlib import Path
 
-# --- single source of truth -------------------------------------------------
-VERSION = "0.3.18"
-TAG = f"v{VERSION}"
-REPO = "x0c/sesskit"
-PURE_WHEEL_NAME = f"sesskit-{VERSION}-py3-none-any.whl"
-PURE_WHEEL_URL = f"https://github.com/{REPO}/releases/download/{TAG}/{PURE_WHEEL_NAME}"
-MACOS_WHEEL_NAME = (
-    f"sesskit-{VERSION}-cp310-abi3-"
-    "macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl"
-)
-MACOS_WHEEL_URL = f"https://github.com/{REPO}/releases/download/{TAG}/{MACOS_WHEEL_NAME}"
-SDIST_NAME = f"sesskit-{VERSION}.tar.gz"
-SDIST_URL = f"https://github.com/{REPO}/releases/download/{TAG}/{SDIST_NAME}"
-# SHA-256 for the SessKit v0.3.18 release assets.
-PURE_WHEEL_SHA256 = "4dbaba47e103f900d4056ca23da5305e30e5bc42db4cf93d630d3d52956f935d"
-MACOS_WHEEL_SHA256 = "392723a29d0a5ad43f34091cc40a3fecbaa4f95a866233558d1a5bf096b0f572"
-SDIST_SHA256 = "092fd2f600261efc9f34a8dad51201902a3a64b1187ab5dda8a6252d93fe157d"
-# Minimum version declared in Corral's pyproject.toml dependencies.
-REQUIRES = f"sesskit>={VERSION}"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import dep_pins  # noqa: E402
+
+_PIN = dep_pins.SESSKIT
+assert _PIN.pure_wheel is not None and _PIN.macos_wheel is not None and _PIN.sdist is not None
+
+VERSION = _PIN.version
+TAG = _PIN.tag
+REPO = _PIN.repo
+PURE_WHEEL_NAME = _PIN.pure_wheel.name
+PURE_WHEEL_URL = _PIN.pure_wheel.url
+PURE_WHEEL_SHA256 = _PIN.pure_wheel.sha256
+MACOS_WHEEL_NAME = _PIN.macos_wheel.name
+MACOS_WHEEL_URL = _PIN.macos_wheel.url
+MACOS_WHEEL_SHA256 = _PIN.macos_wheel.sha256
+SDIST_NAME = _PIN.sdist.name
+SDIST_URL = _PIN.sdist.url
+SDIST_SHA256 = _PIN.sdist.sha256
+REQUIRES = _PIN.requires
 
 
 def _select_wheel(platform_name: str | None = None) -> tuple[str, str, str]:
-    """Return ``(name, url, sha256)`` for ``platform_name`` (default: current OS).
-
-    macOS installs the prebuilt universal2 native wheel so ``sesskit._native``
-    accelerates Codex/OpenCode scanning and lowers Python allocator churn; other
-    platforms keep the universal pure-Python compatibility wheel.
-    """
-    plat = sys.platform if platform_name is None else platform_name
-    if plat == "darwin":
-        return MACOS_WHEEL_NAME, MACOS_WHEEL_URL, MACOS_WHEEL_SHA256
-    return PURE_WHEEL_NAME, PURE_WHEEL_URL, PURE_WHEEL_SHA256
+    wheel = _PIN.select_wheel(platform_name)
+    return wheel.name, wheel.url, wheel.sha256
 
 
 WHEEL_NAME, WHEEL_URL, WHEEL_SHA256 = _select_wheel()
 
 
 def wheel_requirement(platform_name: str | None = None) -> str:
-    """PEP 508 direct reference with digest for pip."""
-    if platform_name is None:
-        return f"sesskit @ {WHEEL_URL}#sha256={WHEEL_SHA256}"
-    _name, url, sha256 = _select_wheel(platform_name)
-    return f"sesskit @ {url}#sha256={sha256}"
+    return _PIN.wheel_requirement(platform_name)
 
 
 def homebrew_resource_block() -> str:
-    """Ruby ``resource "sesskit"`` block for the Homebrew formula generator."""
-    return (
-        "  on_macos do\n"
-        '    resource "sesskit" do\n'
-        f'      url "{MACOS_WHEEL_URL}"\n'
-        f'      sha256 "{MACOS_WHEEL_SHA256}"\n'
-        "    end\n"
-        "  end\n"
-        "  on_linux do\n"
-        '    resource "sesskit" do\n'
-        f'      url "{PURE_WHEEL_URL}"\n'
-        f'      sha256 "{PURE_WHEEL_SHA256}"\n'
-        "    end\n"
-        "  end"
-    )
+    return _PIN.homebrew_resource_block()
 
 
 def uv_source_table() -> str:
-    """``[tool.uv.sources]`` block derived from this pin for Corral's pyproject.
-
-    Canonical direction: this module owns the pin (VERSION / WHEEL_URL);
-    ``pyproject.toml`` mirrors the generated block verbatim. uv-only metadata:
-    published install paths keep using the plain ``sesskit>=…`` range.
-    """
-    return (
-        "[tool.uv.sources]\n"
-        "sesskit = [\n"
-        f'  {{ url = "{MACOS_WHEEL_URL}", marker = "sys_platform == \'darwin\'" }},\n'
-        f'  {{ url = "{PURE_WHEEL_URL}", marker = "sys_platform != \'darwin\'" }},\n'
-        "]\n"
-    )
-
-
-def _sha256_url(url: str) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "corral-sesskit-dep"})
-    last_err: Exception | None = None
-    for _ in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return hashlib.sha256(resp.read()).hexdigest()
-        except Exception as exc:  # noqa: BLE001 - retry transient CDN/TLS blips
-            last_err = exc
-    raise RuntimeError(f"download failed: {url} ({last_err})")
+    return _PIN.uv_source_table()
 
 
 def verify_published_digests() -> None:
-    """Fail loudly if the Release assets no longer match the pinned digests."""
-    checks = (
-        ("macos wheel", MACOS_WHEEL_URL, MACOS_WHEEL_SHA256),
-        ("pure wheel", PURE_WHEEL_URL, PURE_WHEEL_SHA256),
-        ("sdist", SDIST_URL, SDIST_SHA256),
-    )
-    errors: list[str] = []
-    for label, url, expected in checks:
-        actual = _sha256_url(url)
-        if actual != expected:
-            errors.append(f"{label} sha256 mismatch: got {actual}, want {expected}")
-    if errors:
-        raise SystemExit("; ".join(errors))
+    try:
+        _PIN.verify_published_digests()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> int:

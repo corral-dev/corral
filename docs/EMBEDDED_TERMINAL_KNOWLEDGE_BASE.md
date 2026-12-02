@@ -103,7 +103,7 @@ stateDiagram-v2
 - **输入转发是黑名单不是白名单**：右栏持焦时，corral **只拦截壳层键**（`Ctrl+\` 回列表、有选区时的 `Ctrl+C` 复制、主界面高优先级的 `Ctrl+F` 全文搜索 / `Ctrl+P` 置顶 / `Ctrl+N` 新建 / `Ctrl+T` 高级操作等），其余按键一律尽量译成 tmux 键名后放行；译不出但仍有 `event.character`（含 `Ctrl+_` 的 `\x1f` 等控制字节）时走 `send_literal` 兜底。禁止再写成「只转发 Ctrl+字母」——那会让 `Ctrl+/`（多数终端 ≡ `Ctrl+_`，Claude Code 撤销输入）等静默丢失。**不要拦截 `Ctrl+A`**（行首，必须交给助手）。**不要拦截 `Ctrl+Shift+B` / `Ctrl+B`**：侧栏显隐没有快捷键，只点顶栏 ◀/▶。回归：`TranslateTextualKeyTests`。
 - `Ctrl+C` 有选中文本时复制；没有选区时发送给助手中断运行，不能让终端界面自身退出。
 - **这一格没有活着的助手时，回车不转发、改为重启该会话**（`_is_restart_target()`：静态对话预览格与「会话已结束」格）。托管首帧尚未到达那种回退态**不算**——那条会话活着，回车必须原样发给助手。重启动作本身由界面层执行，见 [终端界面知识库](TERMINAL_UI_KNOWLEDGE_BASE.md) §6「已结束会话必须永远留着重启入口」。
-- 粘贴走 `set-buffer` + `paste-buffer -p`，保留 bracketed paste 语义。
+- 粘贴走共享已验证实现（`agent_session_control.terminal`）：每次调用独立 buffer、`paste-buffer -p -d` 保留 bracketed paste 语义；正文经 `load-buffer -` 走 stdin，不再出现在进程 argv 里。
 - pane 声明鼠标捕获时，滚轮以 press-only SGR 鼠标序列转发，并由后台队列限速、积压丢旧；否则滚轮调整 `history_offset`，以 `capture-pane -S/-E` 抓取真实历史窗口。
 - 滚轮命中右栏即处理，不要求右栏持有键盘焦点；命中左栏则滚会话列表。
 - **单击转发、拖拽留给 Corral（2026-10-07 机主要求）**：实时格里的助手声明了鼠标捕获（`mouse_any_flag`）且正看直播（`history_offset == 0`）时，按下与松开落在同一格的一次单击（左 / 中 / 右键，带 Shift/Alt/Ctrl 修饰）在松开时以「press + release」一对鼠标序列转发给助手——OpenCode 等自带可点 TUI 的助手因此能直接点选。按下后移动过的**拖拽不转发**，仍由 Textual 原生选择完成并经 OSC 52 复制：内层程序自己的选区复制只会写进 tmux，到不了系统剪贴板（托管 tmux 没有真实终端客户端），把拖拽交出去等于「能选不能复制」。转发的连击不再触发 Textual 的双击全选。悬停移动（1003 any-motion）与按住拖动类交互暂不转发，产品需要时先重新定义与选词的冲突。编码按 pane 声明走 SGR 1006，未声明 SGR 时用经典 X10 编码（坐标超过 95 列 / 行时放弃该次转发）。点击与滚轮同走后台鼠标发送队列，点击序列不会因积压被丢弃。回归：`EmbedMouseClickTests`。
@@ -416,12 +416,16 @@ Release acceptance (2026-10-17, CLI 0.24.320, source `4524518`): the complete ga
 | 控制客户端 | `tmux -C attach` | `embed.ControlChannel` | 高频按键、窗口调整、事件驱动抓帧和主题报告 |
 | 抓帧通道 | `capture-pane -p -e` | `embed.capture()` | 获取 tmux 已渲染的含 SGR 画面 |
 | pane 状态查询 | `display-message` | `embed.pane_state()` | 光标、鼠标捕获、历史大小等低频状态 |
-| 输入缓冲区 | `corral-embed` | `embed.paste()` | 多行粘贴并保留 bracketed paste |
+| 输入与判活实现 | `agent_session_control.terminal` | `embed.paste_detailed()` / `send_key_detailed()` / `pane_liveness()` → `embed_terminal.py` | 分类、三态判活、跨进程输入锁与粘贴 buffer（唯一实现） |
+| 输入缓冲区 | 共享库每次调用独立命名 | `embed.paste()` → `embed_terminal.paste_detailed()` | 多行粘贴并保留 bracketed paste |
 | 鼠标发送队列 | 每会话有界队列 | `embed.send_mouse_sequence()` | 触控板高频滚动下避免卡住终端界面 |
 | 本地异常记录 | `~/.cache/corral/embed-error.log` | `corral._log_embed_error()` | 抓帧线程异常后定位问题，线程继续自愈 |
 
 ## §6 核心业务规则与隐性约束
 
+- **输入与判活只有一份实现（2026-12-02 起）**：粘贴、按键发送、注入结果分类（确定失败 / 不确定 / 可能已送达）、存活三态与跨进程输入锁都由 `agent_session_control.terminal` 提供；`embed.py` 只保留产品侧门面（控制通道快路径、导航取消、退出取证 buffer）和 `embed_terminal.py` 这层宿主绑定（Corral 自己的 socket、1.5s 交互预算、既有锁文件路径）。禁止再在 Corral 里写第二套 tmux 错误分类、三态判活或粘贴 buffer 命名。
+- **判死口径随共享库**：权威 target-not-found（含 `can't find session`、`no server running`、服务器不存在时的 `error connecting to`）才算 `dead`；超时、tmux 缺席、无法解析的非零退出仍是 `unknown`，未知绝不触发清绑定或 resume。只有确定失败（如 `pane_gone`）才允许走同会话原生恢复。
+- **锁文件与历史版本同名**：`terminal_navigation_state.lock_path()` 由 socket argv + 会话名哈希得到，与升级前逐字相同；原地升级期间仍在运行的旧进程与新版本排在同一把跨进程锁上，TUI、手机投递和控制运行不会交错写同一个输入框。
 - **Deferred work belongs to the binding that created it (2026-09-30 review).** When a live pane changes session, becomes a preview, is parked, restarts, or unmounts, cancel its pending debounced resize. An old layout request must never resize the newly bound session. Capture and pane-state queries must recheck both binding generation and session after blocking calls, before changing capture size, renewing a viewer registration, resizing a host, or parsing a frame. Unmount invalidates in-flight results before releasing its viewer registration. These ownership checks preserve the latest-used-viewer size policy. Regression coverage belongs in `tests/test_tui_embed_review.py`. Textual documents cooperative thread cancellation and main-thread UI delivery in its [worker guide](https://textual.textualize.io/guide/workers/#thread-workers); stopping a [timer](https://textual.textualize.io/api/timer/#textual.timer.Timer.stop) prevents an obsolete deferred callback from firing.
 - **AI 易错点**【输入转发是黑名单】**右栏持焦时只拦壳层快捷键，其余一律放行**。`translate_textual_key` 必须覆盖 `Ctrl+_` / `Ctrl+/`（→ `C-_`）、带修饰方向键、`Alt+字母` 等；译不出时 EmbedPane 还要用 `event.character`（含非打印控制字节）`send_literal` 兜底。禁止退回「只转发 `Ctrl+字母`」白名单——真机事故：内嵌 Claude Code 里 `Ctrl+/` 撤销输入无效。壳层键清单：`Ctrl+\`、有选区的 `Ctrl+C`、主界面 `Ctrl+F` / `Ctrl+P` / `Ctrl+N` / `Ctrl+T`（priority）。**不要拦截 `Ctrl+A`**（行首）。**不要拦截 `Ctrl+Shift+B` / `Ctrl+B`**（侧栏显隐没有快捷键）。回归：`TranslateTextualKeyTests`。
 - **AI 易错点**【禁止】用 tmux attach 来实现右栏显示 -> 必须以 `capture-pane` 抓画面、以输入转发操作原 pane（原因：attach 会接管终端，破坏终端界面左右分栏与多会话切换）。

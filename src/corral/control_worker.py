@@ -843,6 +843,14 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
         return baseline
 
     def _send_text(key: str, text: str) -> None:
+        """Composite paste→Enter under the pane's shared cross-process lock.
+
+        `hub.send_text` owns Corral's product policy (runtime composer checks,
+        opencode API steer, dead-binding recovery) and performs the injection
+        through the shared verified terminal implementation. This outer lock
+        is the same lock file every Corral process uses, so two runs, the TUI
+        and a phone send can never interleave into one composer.
+        """
         from corral import embed
         from corral.remote.sessions import ActionError, PartialInjectionError
 

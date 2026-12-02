@@ -66,6 +66,7 @@ _READONLY_METHODS = frozenset(
         protocol.M_SESSION_USER_PROMPTS,
         protocol.M_SESSION_SKILLS,
         protocol.M_SESSION_FILES,
+        protocol.M_SESSION_MODELS,
         protocol.M_SESSION_WATCH,
         protocol.M_SESSION_UNWATCH,
         protocol.M_SCREEN_WATCH,
@@ -216,6 +217,7 @@ _CONCURRENT_READ_METHODS = frozenset(
         protocol.M_SESSION_USER_PROMPTS,
         protocol.M_SESSION_SKILLS,
         protocol.M_SESSION_FILES,
+        protocol.M_SESSION_MODELS,
         protocol.M_MEDIA_IMAGE,
         protocol.M_MEDIA_FILE,
         protocol.M_SEARCH,
@@ -1444,6 +1446,7 @@ class RemoteService:
                 protocol.CAPABILITY_QUOTAS: self._subswap_plugin_enabled(),
                 protocol.CAPABILITY_PLUGIN_MANAGEMENT: True,
                 protocol.CAPABILITY_COMPOSER_COMPLETIONS: True,
+                protocol.CAPABILITY_SESSION_MODEL_SWITCH: True,
                 "plugins": self._remote_plugin_capabilities(),
             },
         }
@@ -1563,6 +1566,22 @@ class RemoteService:
             _key(params),
             query=str(params.get("q") or ""),
             limit=_int_param(params, "limit", 20, max_value=100),
+        )
+
+    def _session_models(self, connection: Connection, params: dict):
+        return self.hub.session_models(_key(params))
+
+    def _session_set_model(self, connection: Connection, params: dict):
+        model_raw = params.get("model")
+        effort_raw = params.get("effort")
+        model = None if model_raw is None else str(model_raw)
+        effort = None if effort_raw is None else str(effort_raw)
+        osc_report = self._connection_osc_report(connection)
+        return self.hub.set_session_model(
+            _key(params),
+            model=model,
+            effort=effort,
+            **_optional_osc_kwargs(self.hub.set_session_model, osc_report),
         )
 
     def _session_tool_detail(self, connection: Connection, params: dict):
@@ -2628,6 +2647,8 @@ _HANDLERS = {
     protocol.M_SESSION_USER_PROMPTS: RemoteService._session_user_prompts,
     protocol.M_SESSION_SKILLS: RemoteService._session_skills,
     protocol.M_SESSION_FILES: RemoteService._session_files,
+    protocol.M_SESSION_MODELS: RemoteService._session_models,
+    protocol.M_SESSION_SET_MODEL: RemoteService._session_set_model,
     protocol.M_SESSION_WATCH: RemoteService._session_watch,
     protocol.M_SESSION_UNWATCH: RemoteService._session_unwatch,
     protocol.M_SESSION_MARK_READ: RemoteService._session_mark_read,

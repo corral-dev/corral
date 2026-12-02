@@ -189,7 +189,7 @@ elif [ -f "$(dirname "$0")/scripts/control_dep.py" ]; then
 fi
 if [ -z "$CONTROL_REQ" ]; then
   # Keep in sync with scripts/control_dep.py (curl|bash has no local helper).
-  CONTROL_REQ="agent-session-control @ https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl#sha256=780062cff852f6adef82c94a7057f7d95c8d8cd8768e1e96a1bfa4c9b8ea2392"
+  CONTROL_REQ="agent-session-control @ https://github.com/x0c/agent-session-control/releases/download/v0.1.5/agent_session_control-0.1.5-py3-none-any.whl#sha256=5d06e6ad0207646f953d2c32fbe84d79c12947085d09fb5360995bca6cabbba4"
 fi
 echo "正在安装依赖 agent-session-control ..."
 pip_install "$CONTROL_REQ"

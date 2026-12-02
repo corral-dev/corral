@@ -10,10 +10,10 @@ resolution-markers = [
 
 [[package]]
 name = "agent-session-control"
-version = "0.1.4"
-source = { url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl" }
+version = "0.1.5"
+source = { url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.5/agent_session_control-0.1.5-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl", hash = "sha256:780062cff852f6adef82c94a7057f7d95c8d8cd8768e1e96a1bfa4c9b8ea2392" },
+    { url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.5/agent_session_control-0.1.5-py3-none-any.whl", hash = "sha256:5d06e6ad0207646f953d2c32fbe84d79c12947085d09fb5360995bca6cabbba4" },
 ]
 
 [package.metadata]
@@ -135,7 +135,7 @@ wheels = [
 
 [[package]]
 name = "corral"
-version = "1.0.9"
+version = "1.0.10"
 source = { editable = "." }
 dependencies = [
     { name = "agent-session-control" },
@@ -162,7 +162,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-session-control", url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.4/agent_session_control-0.1.4-py3-none-any.whl" },
+    { name = "agent-session-control", url = "https://github.com/x0c/agent-session-control/releases/download/v0.1.5/agent_session_control-0.1.5-py3-none-any.whl" },
     { name = "cryptography", marker = "extra == 'remote'", specifier = ">=42" },
     { name = "pillow", marker = "extra == 'remote'", specifier = ">=10" },
     { name = "segno", marker = "extra == 'remote'", specifier = ">=1.6" },

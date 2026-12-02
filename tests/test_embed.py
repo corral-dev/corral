@@ -327,185 +327,63 @@ class SessionIoTests(unittest.TestCase):
         self.assertEqual(calls[1][-2:], ["--", "Enter"])
         self.assertEqual(calls[2][-2:], ["--", "C-c"])
 
-    def test_paste_uses_buffer_with_bracketed_flag(self):
+    def test_paste_and_liveness_delegate_to_the_shared_terminal(self):
+        """注入与判活由共享库实现，embed 只做兼容门面（生产路径就是这一条）。"""
+        from agent_session_control import terminal as shared_terminal
+
+        from corral import embed_terminal
+
         calls = []
 
-        def run_side_effect(argv, **_kwargs):
-            calls.append(argv)
-            return subprocess.CompletedProcess(args=argv, returncode=0)
+        class FakeBackend:
+            def paste_detailed(self, pane, text):
+                calls.append(("paste", pane, text))
+                return shared_terminal.InjectionResult(True)
 
-        with mock.patch.object(embed.subprocess, "run", side_effect=run_side_effect):
-            embed.paste("sc-claude-1", "line1\nline2")
-        self.assertEqual(len(calls), 2)
-        set_name = calls[0][5]
-        self.assertTrue(set_name.startswith("corral-embed-"))
-        self.assertNotEqual(set_name, "corral-embed")
-        self.assertEqual(calls[0][3:5], ["set-buffer", "-b"])
-        self.assertEqual(calls[0][-1], "line1\nline2")
-        self.assertEqual(calls[1][3:6], ["paste-buffer", "-p", "-d"])
-        self.assertIn(set_name, calls[1])
-        self.assertEqual(calls[1][-1], "sc-claude-1")
+            def send_key_detailed(self, pane, *keys):
+                calls.append(("key", pane, keys))
+                return shared_terminal.InjectionResult(False, "tmux_error", True)
 
-    def test_paste_buffers_are_unique_per_call(self):
-        """Concurrent sends must not share one buffer (cross-target overwrite)."""
-        names = []
+            def liveness(self, pane):
+                calls.append(("live", pane))
+                return "dead"
 
-        def run_side_effect(argv, **_kwargs):
-            if argv[3:5] == ["set-buffer", "-b"]:
-                names.append(argv[5])
-            return subprocess.CompletedProcess(args=argv, returncode=0)
+            def pane_lock(self, pane):
+                calls.append(("lock", pane))
+                return threading.RLock()
 
-        with mock.patch.object(embed.subprocess, "run", side_effect=run_side_effect):
-            self.assertTrue(embed.paste("pane-a", "aaa"))
-            self.assertTrue(embed.paste("pane-b", "bbb"))
-        self.assertEqual(len(names), 2)
-        self.assertNotEqual(names[0], names[1])
+        with mock.patch.object(embed_terminal, "backend_for", return_value=FakeBackend()):
+            self.assertTrue(embed.paste("pane-a", "hello"))
+            res = embed.paste_detailed("pane-a", "")
+            self.assertTrue(res.ok)
+            missed = embed.send_key_detailed("pane-a", "Enter")
+            self.assertEqual((missed.ok, missed.cause, missed.uncertain), (False, "tmux_error", True))
+            self.assertEqual(embed.pane_liveness("pane-a"), "dead")
+            with embed.input_transaction("pane-a"):
+                pass
+        injected = [call for call in calls if call[0] != "lock"]
+        self.assertEqual(injected[0], ("paste", "pane-a", "hello"))
+        self.assertEqual(injected[1], ("paste", "pane-a", ""))
+        self.assertEqual(injected[2], ("key", "pane-a", ("Enter",)))
+        self.assertEqual(injected[3], ("live", "pane-a"))
+        self.assertTrue(any(call == ("lock", "pane-a") for call in calls), "序列化输入锁先拿")
 
-    def test_concurrent_pastes_never_share_a_buffer(self):
-        """Two threads pasting at once land in different buffers, same targets."""
-        import threading as _threading
+    def test_injection_result_is_the_shared_type_with_tuple_compat(self):
+        from agent_session_control import terminal as shared_terminal
 
-        seen: dict[str, str] = {}
-        lock = _threading.Lock()
-
-        def run_side_effect(argv, **_kwargs):
-            if argv[3:5] == ["set-buffer", "-b"]:
-                with lock:
-                    seen[argv[5]] = argv[-1]
-            return subprocess.CompletedProcess(args=argv, returncode=0)
-
-        barrier = _threading.Barrier(2)
-
-        def _one(target: str, text: str) -> None:
-            barrier.wait()
-            self.assertTrue(embed.paste(target, text))
-
-        first = _threading.Thread(target=_one, args=("pane-a", "text-for-A"))
-        second = _threading.Thread(target=_one, args=("pane-b", "text-for-B"))
-        # One process-global patch owns both threads. Per-thread patches can
-        # restore another thread's mock and leak it into later real tmux tests.
-        with mock.patch.object(embed.subprocess, "run", side_effect=run_side_effect):
-            first.start()
-            second.start()
-            first.join()
-            second.join()
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(set(seen.values()), {"text-for-A", "text-for-B"})
-
-    def test_paste_detailed_reports_safe_causes(self):
-        from corral.embed import InjectionResult
-
-        def _rc1(argv, **_kwargs):
-            if argv[3] == "set-buffer":
-                return subprocess.CompletedProcess(args=argv, returncode=0)
-            return subprocess.CompletedProcess(args=argv, returncode=1, stderr=b"boom")
-
-        with mock.patch.object(embed.subprocess, "run", side_effect=_rc1):
-            with mock.patch.object(embed, "pane_liveness", return_value="dead"):
-                res = embed.paste_detailed("dead-pane", "hi")
-                # paste-buffer rc!=0 without a missing-target note stays uncertain.
-                self.assertEqual((res.ok, res.uncertain), (False, True))
-            with mock.patch.object(embed, "pane_liveness", return_value="alive"):
-                res = embed.paste_detailed("busy-pane", "hi")
-                self.assertFalse(res.ok)
-                self.assertTrue(res.uncertain)
-        with mock.patch.object(
-            embed.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 1)
-        ):
-            # set-buffer timeout: certain failure, no terminal effect.
-            res = embed.paste_detailed("slow-pane", "hi")
-            self.assertEqual((res.ok, res.cause, res.uncertain), (False, "tmux_busy", False))
-        with mock.patch.object(
-            embed.subprocess, "run", side_effect=FileNotFoundError()
-        ):
-            res = embed.paste_detailed("no-tmux", "hi")
-            self.assertEqual((res.ok, res.cause, res.uncertain), (False, "tmux_unavailable", False))
-        res = embed.paste_detailed("any", "")
-        self.assertEqual((res.ok, res.cause, res.uncertain), (True, "", False))
-        self.assertIsInstance(res, InjectionResult)
-        ok, _cause = res  # tuple unpacking stays compatible
-        self.assertTrue(ok)
-
-    def test_paste_buffer_timeout_is_uncertain_never_retried(self):
-        """paste-buffer may have delivered before the timeout → uncertain."""
-        calls = []
-
-        def _run(argv, **_kwargs):
-            calls.append(argv)
-            if "paste-buffer" in argv:
-                raise subprocess.TimeoutExpired(argv, 1.5)
-            return subprocess.CompletedProcess(args=argv, returncode=0)
-
-        with mock.patch.object(embed.subprocess, "run", side_effect=_run):
-            res = embed.paste_detailed("pane-a", "hello")
-        self.assertEqual((res.ok, res.cause, res.uncertain), (False, "uncertain", True))
-        # The per-call buffer is cleaned up even on failure (same unique name).
-        set_buf = next(a for a in calls if a[3] == "set-buffer")
-        deletes = [a for a in calls if a[3] == "delete-buffer"]
-        self.assertEqual(len(deletes), 1)
-        self.assertEqual(deletes[0][5], set_buf[5])
-
-    def test_paste_missing_target_with_dead_probe_is_certain(self):
-        """Authoritative target-not-found + dead probe → certain, eligible for recovery."""
-        def _run(argv, **_kwargs):
-            if "paste-buffer" in argv:
-                return subprocess.CompletedProcess(
-                    args=argv, returncode=1, stderr=b"can't find session: pane-dead"
-                )
-            return subprocess.CompletedProcess(args=argv, returncode=0)
-
-        with mock.patch.object(embed.subprocess, "run", side_effect=_run):
-            with mock.patch.object(embed, "pane_liveness", return_value="dead"):
-                res = embed.paste_detailed("pane-dead", "hello")
-                self.assertEqual((res.ok, res.cause, res.uncertain), (False, "pane_gone", False))
-
-    def test_pane_liveness_tristate_from_real_subprocess_shapes(self):
-        """Unknowns (timeouts, transport, unparseable) must never read as dead."""
-        argv0 = ["tmux", "has-session", "-t", "x"]
-        with mock.patch.object(
-            embed.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(args=argv0, returncode=0),
-        ):
-            self.assertEqual(embed.pane_liveness("p"), "alive")
-        with mock.patch.object(
-            embed.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(
-                args=argv0, returncode=1, stderr=b"can't find session: p"
-            ),
-        ):
-            self.assertEqual(embed.pane_liveness("p"), "dead")
-        with mock.patch.object(
-            embed.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(
-                args=argv0, returncode=1, stderr=b"no server running on /tmp/x"
-            ),
-        ):
-            self.assertEqual(embed.pane_liveness("p"), "unknown")
-        with mock.patch.object(
-            embed.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(args=argv0, returncode=1, stderr=b"weird"),
-        ):
-            self.assertEqual(embed.pane_liveness("p"), "unknown")
-        # Actual timeouts and spawn failures are unknown, not dead.
-        with mock.patch.object(
-            embed.subprocess, "run", side_effect=subprocess.TimeoutExpired(argv0, 1.5)
-        ):
-            self.assertEqual(embed.pane_liveness("p"), "unknown")
-        with mock.patch.object(embed.subprocess, "run", side_effect=OSError("busy")):
-            self.assertEqual(embed.pane_liveness("p"), "unknown")
-        with mock.patch.object(embed.subprocess, "run", side_effect=FileNotFoundError()):
-            self.assertEqual(embed.pane_liveness("p"), "unknown")
+        self.assertIs(embed.InjectionResult, shared_terminal.InjectionResult)
+        ok, cause = embed.InjectionResult(False, "pane_gone", False)
+        self.assertEqual((ok, cause), (False, "pane_gone"))
+        self.assertEqual(embed.InjectionResult(True).ok, True)
 
     def test_send_key_timeout_is_uncertain(self):
-        with mock.patch.object(
-            embed, "_active_channel", return_value=None
-        ), mock.patch.object(
-            embed.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 1.5)
-        ):
+        from agent_session_control import terminal as shared_terminal
+
+        with mock.patch.object(embed, "_active_channel", return_value=None), \
+                mock.patch.object(
+                    shared_terminal.subprocess, "run",
+                    side_effect=subprocess.TimeoutExpired([], 1.5),
+                ):
             res = embed.send_key_detailed("pane-a", "Enter")
             self.assertEqual((res.ok, res.cause, res.uncertain), (False, "uncertain", True))
 
@@ -643,6 +521,136 @@ class SessionIoTests(unittest.TestCase):
             embed._ensure_manual_window_size("corral-claude-retry")
             self.assertEqual(run.call_count, 2, "成功后才缓存")
         embed._manual_window_size_sockets.clear()
+
+
+class RealTerminalInputTests(unittest.TestCase):
+    """真实隔离 tmux：生产输入/判活路径端到端（绝不触碰用户活跃会话）。
+
+    唯一 socket + 合成回显代理（无模型、无登录）；所有断言都从真实
+    capture-pane 与真实 tmux 失败形状得出，不 mock 共享库内部。
+    """
+
+    SOCKET = "corral-test-input"
+    PANE = "corral-claude-aaaa1111"
+
+    def setUp(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is not installed")
+        self.tmp = tempfile.mkdtemp(prefix="corral-input-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        script = os.path.join(self.tmp, "echo_agent.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "sys.stdout.write('ECHO-READY\\n'); sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    text = line.rstrip('\\n')\n"
+                "    if not text: continue\n"
+                "    sys.stdout.write('ECHO:' + text + '\\n'); sys.stdout.flush()\n"
+            )
+        self._tmux("kill-server")
+        self.addCleanup(self._tmux, "kill-server")
+        for name, argv in (
+            (self.PANE, [sys.executable, script]),
+            ("keep", ["sleep", "60"]),
+        ):
+            subprocess.run(
+                ["tmux", "-L", self.SOCKET, "-f", "/dev/null", "new-session", "-d", "-s", name,
+                 "-x", "120", "-y", "30", "--", *argv],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=embed.keepalive.tmux_env(),
+            )
+        patcher = mock.patch.object(embed.keepalive, "tmux_argv", lambda name=None: ("tmux", "-L", self.SOCKET))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _tmux(self, *args):
+        return subprocess.run(
+            ["tmux", "-L", self.SOCKET, *args],
+            capture_output=True, text=True, check=False,
+            env=embed.keepalive.tmux_env(),
+        )
+
+    def _screen(self) -> str:
+        return (embed.capture(self.PANE) or "").replace("\x1b", "")
+
+    def _wait_for(self, needle: str, timeout: float = 10.0) -> str:
+        deadline = time.monotonic() + timeout
+        screen = ""
+        while time.monotonic() < deadline:
+            screen = self._screen()
+            if needle in screen.replace("\n", ""):
+                return screen
+            time.sleep(0.1)
+        self.fail(f"{needle!r} never appeared in the pane: {screen!r}")
+
+    def test_production_paste_and_submit_reach_the_pane(self):
+        """embed.paste / send_key_detailed 经共享实现真正写进 pane 并提交。"""
+        self.assertTrue(embed.paste(self.PANE, "production line"))
+        self.assertTrue(embed.send_key_detailed(self.PANE, "Enter").ok)
+        self._wait_for("ECHO:production line")
+
+    def test_concurrent_pastes_stay_intact(self):
+        """并发投递不会串话：两条长文本都完整落地（共享库每次调用独立 buffer）。"""
+        first = "A" * 120
+        second = "B" * 120
+        barrier = threading.Barrier(2)
+
+        def one(text: str) -> None:
+            barrier.wait()
+            self.assertTrue(embed.paste(self.PANE, text))
+
+        threads = [threading.Thread(target=one, args=(text,)) for text in (first, second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        screen = self._wait_for(first)
+        self.assertIn(second, screen.replace("\n", ""))
+
+    def test_paste_into_a_dead_pane_is_a_certain_failure(self):
+        """权威 target-not-found + 探针 dead：确定失败（可恢复，绝不重复投递）。"""
+        self._tmux("kill-session", "-t", self.PANE)
+        deadline = time.monotonic() + 5.0
+        while embed.pane_liveness(self.PANE) != "dead" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        res = embed.paste_detailed(self.PANE, "hello")
+        self.assertEqual((res.ok, res.cause, res.uncertain), (False, "pane_gone", False))
+
+    def test_paste_timeout_after_delivery_is_uncertain(self):
+        """粘贴一旦超时可能已送达：不确定，绝不能当失败重试。"""
+        from agent_session_control import terminal as shared_terminal
+
+        real_run = subprocess.run
+
+        def run(argv, **kwargs):
+            if "paste-buffer" in argv:
+                raise subprocess.TimeoutExpired(argv, 1.5)
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(shared_terminal.subprocess, "run", side_effect=run):
+            res = embed.paste_detailed(self.PANE, "slow line")
+        self.assertEqual((res.ok, res.cause, res.uncertain), (False, "uncertain", True))
+
+    def test_liveness_is_shared_tristate(self):
+        """alive / 会话消失 / 服务器消失都权威判死；超时与无 tmux 保持 unknown。"""
+        from agent_session_control import terminal as shared_terminal
+
+        self.assertEqual(embed.pane_liveness(self.PANE), "alive")
+        self._tmux("kill-session", "-t", self.PANE)
+        deadline = time.monotonic() + 5.0
+        while embed.pane_liveness(self.PANE) != "dead" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(embed.pane_liveness(self.PANE), "dead")
+        self._tmux("kill-server")
+        self.assertEqual(embed.pane_liveness(self.PANE), "dead", "服务器不存在即目标权威消失")
+        with mock.patch.object(
+            shared_terminal.subprocess, "run",
+            side_effect=subprocess.TimeoutExpired([], 1.5),
+        ):
+            self.assertEqual(embed.pane_liveness(self.PANE), "unknown")
+        with mock.patch.object(shared_terminal.shutil, "which", return_value=None):
+            self.assertEqual(embed.pane_liveness(self.PANE), "unknown")
 
 
 class HostViewRegistryTests(unittest.TestCase):
@@ -858,28 +866,36 @@ class ImagePasteTests(unittest.TestCase):
             self.assertIsNone(embed._pane_cwd("s"))
 
     def test_save_image_and_paste_path_uses_pane_cwd(self):
+        from agent_session_control import terminal as shared_terminal
+
+        from corral import embed_terminal
+
         tmp_root = tempfile.mkdtemp()
         try:
-            calls = []
+            pasted = []
+
+            class FakeBackend:
+                def paste_detailed(self, pane, text):
+                    pasted.append(text)
+                    return shared_terminal.InjectionResult(True)
+
+                def pane_lock(self, pane):
+                    return threading.RLock()
 
             def check_output_side_effect(argv, **_kwargs):
                 return (tmp_root + "\n").encode()
 
-            def run_side_effect(argv, **_kwargs):
-                calls.append(argv)
-                return subprocess.CompletedProcess(args=argv, returncode=0)
-
             with mock.patch.object(embed.subprocess, "check_output",
                                    side_effect=check_output_side_effect), \
-                    mock.patch.object(embed.subprocess, "run", side_effect=run_side_effect):
+                    mock.patch.object(embed_terminal, "backend_for", return_value=FakeBackend()):
                 path = embed.save_image_and_paste_path("s", b"\xff\xd8\xff-fake")
             self.assertIsNotNone(path)
             self.assertTrue(path.startswith(tmp_root))
             self.assertTrue(path.endswith(".jpg"))
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), b"\xff\xd8\xff-fake")
-            # 落盘后应经 paste() 把路径送进 pane（set-buffer + paste-buffer）
-            self.assertTrue(any("set-buffer" in c for c in calls))
+            # 落盘后路径经共享实现的 paste 送进 pane
+            self.assertEqual(pasted, [path])
         finally:
             shutil.rmtree(tmp_root, ignore_errors=True)
 

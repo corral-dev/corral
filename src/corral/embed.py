@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_session_control import terminal as shared_terminal
 from rich.cells import cell_len as _rich_cell_len
 from rich.color import Color
 from rich.style import Style
@@ -58,8 +59,6 @@ _IMG_SENTINEL_END = IMG_SENTINEL_END
 
 _CREATE_TIMEOUT = 5.0
 _CALL_TIMEOUT = 1.5
-
-_PASTE_BUFFER = "corral-embed"
 
 # 兼容别名：判活本体已迁到 liveness，身份与原函数相同。
 is_alive = liveness.is_alive
@@ -554,8 +553,8 @@ def take_exit_report(name: str) -> ExitReport | None:
     if meta is None:
         return None
     screen = _show_buffer(name, _EXIT_BUFFER_PREFIX + name) or ""
-    _delete_paste_buffer(name, _EXIT_META_PREFIX + name)
-    _delete_paste_buffer(name, _EXIT_BUFFER_PREFIX + name)
+    _delete_buffer(name, _EXIT_META_PREFIX + name)
+    _delete_buffer(name, _EXIT_BUFFER_PREFIX + name)
     status, signal, lifetime = _parse_exit_meta(meta)
     return ExitReport(status, signal, lifetime, _exit_report_lines(screen))
 
@@ -945,21 +944,24 @@ def navigation_transaction(name: str, timeout: float = 5.0):
 
 
 def input_transaction(name: str, *, require_process_lock: bool = False):
-    from corral.terminal_navigation_state import InputLock
+    """该 pane 的跨进程输入锁：共享库实现，锁文件与历史版本同名。
 
-    with _input_locks_guard:
-        current = _input_locks.get(name)
-        if current is None:
-            try:
-                current = InputLock(name)
-            except OSError:
-                if require_process_lock:
-                    raise
+    文件锁打不开（只读 home、权限异常）时退回进程内锁；要求真实进程锁的
+    调用方（导航事务、控制提交）如实报错，而不是以为自己独占。
+    """
+    from corral import embed_terminal
+
+    try:
+        return embed_terminal.input_lock(name)
+    except OSError:
+        if require_process_lock:
+            raise
+        with _input_locks_guard:
+            current = _input_locks.get(name)
+            if current is None:
                 current = threading.RLock()
-            _input_locks[name] = current
-        if require_process_lock and not isinstance(current, InputLock):
-            raise OSError("Native navigation input ownership is unavailable")
-        return current
+                _input_locks[name] = current
+            return current
 
 
 # A viewer's terminal reports focus changes (DECSET 1004) when, for example,
@@ -1049,7 +1051,9 @@ def send_key_detailed(name: str, *keys: str) -> InjectionResult:
     ch = _active_channel(name)
     if ch is not None and ch.command("send", "-t", name, "--", *keys):
         return InjectionResult(True)
-    return _classify_send_result(name, *_run_tmux_capture(name, ["send-keys", "-t", name, "--", *keys]))
+    from corral import embed_terminal
+
+    return embed_terminal.send_key_detailed(name, *keys)
 
 
 def _send(name: str, argv: list[str]) -> bool:
@@ -1066,106 +1070,15 @@ def _send(name: str, argv: list[str]) -> bool:
     return completed.returncode == 0
 
 
-# 注入失败的原因码（只在代码内部分类与日志基数使用；用户可见文案一律经
-# i18n 映射，绝不含用户文本/tmux 原始 stderr）：
-# pane_gone=目标 pane 已证实不存在；tmux_busy=调用超时（未知而非死亡）；
-# tmux_error=其它非零退出；tmux_unavailable=tmux 二进制起不来；
-# uncertain=可能已送达（超时/歧义，绝不能当失败重试）。
-_INJECT_CAUSES = ("pane_gone", "tmux_busy", "tmux_error", "tmux_unavailable", "uncertain")
+# 注入结果类型与失败原因码由共享库定义（唯一实现），这里只做兼容再导出；
+# 用户可见文案仍走 i18n 映射，原因码里永远不含用户文本或 tmux 原始 stderr。
+InjectionResult = shared_terminal.InjectionResult
 
 
-@dataclass
-class InjectionResult:
-    """单次注入尝试的结果：成功 / 确定失败 / 不确定（可能已送达）。
+def _delete_buffer(name: str, buffer_name: str) -> None:
+    """尽力删掉服务器侧 buffer；失败静默（server 可能已随会话消失）。
 
-    ``uncertain=True`` 意味着调用超时或结果歧义——调用方必须按 partial/unknown
-    处理，绝不能当成确定失败去重试或 resume（副作用可能已经发生）。
-    保留二元组解包兼容（``ok, cause = ...``）。
-    """
-
-    ok: bool
-    cause: str = ""
-    uncertain: bool = False
-
-    def __iter__(self):  # type: ignore[override]
-        yield self.ok
-        yield self.cause
-
-
-# 只有权威的“目标不存在”才算死亡；传输类错误一律未知（未知不判死）。
-_MISSING_TARGET_RE = re.compile(
-    r"can'?t find (session|pane)|couldn'?t find (session|pane)"
-    r"|no such (session|pane)|unknown session|invalid (session|pane)",
-    re.IGNORECASE,
-)
-
-
-def pane_liveness(name: str) -> str:
-    """三态 pane 探针：``"alive"`` | ``"dead"`` | ``"unknown"``。
-
-    只有 tmux 权威的 target-not-found 才判死；超时、子进程起不来、tmux 缺席、
-    以及一切不能解析的非零退出都是 ``"unknown"``——未知绝不能触发清绑定/resume，
-    否则忙 pane 会被复制出第二个进程。本函数是纯查询，不写存活标记。
-    """
-    if not name or shutil.which("tmux") is None:
-        return "unknown"
-    try:
-        completed = subprocess.run(
-            [*keepalive.tmux_argv(name), "has-session", "-t", name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            timeout=_CALL_TIMEOUT, check=False,
-            env=keepalive.tmux_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
-    if completed.returncode == 0:
-        return "alive"
-    if _MISSING_TARGET_RE.search(_decode_tmux_stderr(completed.stderr)):
-        return "dead"
-    return "unknown"
-
-
-def _run_tmux_capture(name: str, argv: list[str]) -> tuple[str, str]:
-    """经外部子进程跑一条 tmux 命令，返回 ``(状态, stderr 文本)``。
-
-    状态：``"ok"`` / ``"failed"``（非零退出） / ``"timeout"``（超时或其它
-    OSError，含义未知） / ``"unavailable"``（tmux 二进制不存在，确定无副作用）。
-    stderr 只在内部做分类，绝不向上传递。
-    """
-    try:
-        completed = subprocess.run(
-            [*keepalive.tmux_argv(name), *argv],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            timeout=_CALL_TIMEOUT, check=False,
-            env=keepalive.tmux_env(),
-        )
-    except FileNotFoundError:
-        return "unavailable", ""
-    except (OSError, subprocess.TimeoutExpired):
-        return "timeout", ""
-    if completed.returncode == 0:
-        return "ok", ""
-    return "failed", _decode_tmux_stderr(completed.stderr)
-
-
-def _classify_send_result(name: str, status: str, err: str) -> InjectionResult:
-    """send-keys 类（有终端副作用）结果分类：不确定绝不判成确定失败。"""
-    if status == "ok":
-        return InjectionResult(True)
-    if status == "unavailable":
-        return InjectionResult(False, "tmux_unavailable", False)
-    if status == "timeout":
-        # 按键可能已在超时前送达——不确定，调用方按 partial/unknown 处理。
-        return InjectionResult(False, "uncertain", True)
-    if _MISSING_TARGET_RE.search(err or "") and pane_liveness(name) == "dead":
-        return InjectionResult(False, "pane_gone", False)
-    return InjectionResult(False, "tmux_error", True)
-
-
-def _delete_paste_buffer(name: str, buffer_name: str) -> None:
-    """尽力删掉本次调用专用的 buffer；失败静默（server 可能已随会话消失）。
-
-    buffer 名每次调用唯一，只会删自己的，绝不会动其它并发调用的 buffer。
+    只用于产品自己的退出取证 buffer（每次名字唯一），不再承担粘贴缓冲。
     """
     try:
         subprocess.run(
@@ -1178,82 +1091,40 @@ def _delete_paste_buffer(name: str, buffer_name: str) -> None:
         pass
 
 
-def _decode_tmux_stderr(raw: object) -> str:
-    """Decode tmux stderr for internal classification only; never surfaced."""
-    try:
-        if isinstance(raw, bytes):
-            return raw.decode("utf-8", "replace")
-        if raw:
-            text = str(raw)
-            return text if len(text) < 500 else text[:500]
-    except Exception:
-        pass
-    return ""
+def pane_liveness(name: str) -> str:
+    """三态 pane 探针（共享库实现）：``"alive"`` | ``"dead"`` | ``"unknown"``。
 
-
-def _paste_buffer_name() -> str:
-    """本次粘贴专用的 buffer 名：并发投递互不覆盖（2026-10-03 修复）。
-
-    旧实现所有目标共用单个 ``corral-embed`` buffer：A set-buffer 后 B 紧接着
-    set-buffer，会把 A 待 paste 的内容冲掉，造成串话或错投。buffer 名带上
-    pid/线程/nanotime，tmux server 内全局唯一；paste-buffer 仍带 ``-d``，
-    用后即删，不堆积。
+    只有 tmux 权威的 target-not-found（含服务器已不存在）才判死；超时、子进程
+    起不来、tmux 缺席以及一切不能解析的非零退出都是 ``"unknown"``——未知绝不能
+    触发清绑定/resume，否则忙 pane 会被复制出第二个进程。本函数是纯查询。
     """
-    return f"{_PASTE_BUFFER}-{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}"
+    from corral import embed_terminal
+
+    return embed_terminal.liveness(name)
 
 
 @_serialized_input
 def paste(name: str, text: str) -> bool:
-    """整段粘贴：经 paste buffer 一次性注入，-p 让目标程序按 bracketed paste 接收。
+    """整段粘贴（共享库实现）：共享库按调用分配独立 buffer，并发不串话。
 
-    刻意走外部子进程而不走控制通道：多行文本含换行，无法作为控制模式行协议的
-    单条命令参数；且数据注入类命令（与 send-keys -l 同类）外部执行是安全的。
-
-    每次调用使用独立 buffer 名（见 `_paste_buffer_name`），并发投递不串话。
-
-    Returns True only when every subprocess step finished with returncode 0.
-    Note: False no longer distinguishes certain failure from uncertainty —
-    remote callers must use `paste_detailed`.
+    Returns True only when every step finished successfully. False no longer
+    distinguishes certain failure from uncertainty — remote callers must use
+    `paste_detailed`.
     """
     return paste_detailed(name, text).ok
 
 
 @_serialized_input
 def paste_detailed(name: str, text: str) -> InjectionResult:
-    """`paste` 的可诊断版：返回成功 / 确定失败 / 不确定（可能已送达）。
+    """`paste` 的可诊断版（共享库实现）：成功 / 确定失败 / 不确定。
 
-    两步语义不同：``set-buffer`` 只写 server 侧 buffer，无终端副作用——它的
-    失败是确定的（可重试、可走死绑定恢复）；``paste-buffer`` 一旦超时或歧义，
-    内容可能已进终端，必须按不确定处理，绝不能自动重试或 resume。
-    失败时尽力删掉本次专用的 buffer（成功时 ``-d`` 已删）；buffer 名唯一，
-    不会动其它并发调用的 buffer。用户正文永远不进原因码。
+    写 buffer 无终端副作用，其失败是确定的（可重试、可走死绑定恢复）；
+    粘贴一旦超时或歧义，内容可能已进终端，必须按不确定处理，绝不能自动重试
+    或 resume。用户正文永远不进原因码。
     """
-    if not text:
-        return InjectionResult(True)
-    buffer_name = _paste_buffer_name()
-    status, _err = _run_tmux_capture(
-        name, ["set-buffer", "-b", buffer_name, "--", text],
-    )
-    if status != "ok":
-        _delete_paste_buffer(name, buffer_name)
-        if status == "timeout":
-            return InjectionResult(False, "tmux_busy", False)
-        if status == "unavailable":
-            return InjectionResult(False, "tmux_unavailable", False)
-        return InjectionResult(False, "tmux_error", False)
-    status, err = _run_tmux_capture(
-        name, ["paste-buffer", "-p", "-d", "-b", buffer_name, "-t", name],
-    )
-    if status == "ok":
-        return InjectionResult(True)
-    _delete_paste_buffer(name, buffer_name)
-    if status == "timeout":
-        return InjectionResult(False, "uncertain", True)
-    if status == "unavailable":
-        return InjectionResult(False, "tmux_unavailable", False)
-    if _MISSING_TARGET_RE.search(err or "") and pane_liveness(name) == "dead":
-        return InjectionResult(False, "pane_gone", False)
-    return InjectionResult(False, "tmux_error", True)
+    from corral import embed_terminal
+
+    return embed_terminal.paste_detailed(name, text)
 
 
 # ---------------------------------------------------------------------------

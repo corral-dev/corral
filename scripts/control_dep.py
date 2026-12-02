@@ -1,61 +1,34 @@
 #!/usr/bin/env python3
-"""Pinned agent-session-control install source shared by CI, install and dev-env.
-
-Mirrors the authority pattern of ``scripts/sesskit_dep.py``: this module owns
-the pin (VERSION / artifact URL / digest); ``pyproject.toml`` and the install
-paths mirror the generated fields verbatim once the coordinator publishes the
-versioned immutable artifact.
-
-Status: the upstream artifact is published as a versioned GitHub Release
-wheel (v0.1.4, x0c/agent-session-control). The pin below is the single
-source of truth; `pyproject.toml` and the install paths mirror the
-generated fields verbatim. A relative path / PYTHONPATH / editable
-install is development only and never the final consumer dependency.
-
-FINAL-PIN HOOK (for the coordinator, after publication):
-  1. Set WHEEL_URL / WHEEL_SHA256 below (keep VERSION in sync).
-  2. Add to pyproject ``dependencies``: ``"agent-session-control>=<VERSION>"``,
-     plus ``[tool.uv.sources]`` block from ``uv-source-table``; ``uv lock``.
-  3. install.sh / verify_clean_install.py pick the pin up automatically;
-     the Homebrew formula generator (scripts/homebrew_formula.py RESOURCES)
-     needs the new ``homebrew_resource_block()`` explicitly, or bottled
-     installs fail ``pip check`` (first hit: v0.24.358).
-"""
+"""Compatibility entrypoint for the canonical agent-session-control pin in ``dep_pins.py``."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
-import urllib.request
+from pathlib import Path
 
-# --- single source of truth -------------------------------------------------
-VERSION = "0.1.4"
-PACKAGE = "agent-session-control"
-# No published artifact yet (private source repo only). The coordinator
-# publishes the versioned wheel, then fills URL + sha256 here.
-WHEEL_URL: str | None = (
-    "https://github.com/x0c/agent-session-control/releases/download/"
-    "v0.1.4/agent_session_control-0.1.4-py3-none-any.whl"
-)
-WHEEL_SHA256: str | None = (
-    "780062cff852f6adef82c94a7057f7d95c8d8cd8768e1e96a1bfa4c9b8ea2392"
-)
-REQUIRES = f"{PACKAGE}>={VERSION}"
-# Requires-Python of the published wheel (from its metadata; pip reports
-# "3.15.2 not in '<3.15,>=3.10'"). Release tooling that builds a scratch
-# interpreter (verify_clean_install.py) must stay inside this range.
-# Bump together with WHEEL_URL / WHEEL_SHA256 when the coordinator publishes.
-REQUIRES_PYTHON = ">=3.10,<3.15"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import dep_pins  # noqa: E402
+
+_PIN = dep_pins.CONTROL
+
+VERSION = _PIN.version
+PACKAGE = _PIN.package
+WHEEL_URL: str | None = _PIN.pure_wheel.url if _PIN.pure_wheel else None
+WHEEL_SHA256: str | None = _PIN.pure_wheel.sha256 if _PIN.pure_wheel else None
+REQUIRES = _PIN.requires
+REQUIRES_PYTHON = _PIN.requires_python or ""
 
 
 def published() -> bool:
-    """True once the coordinator has published a versioned immutable artifact."""
-    return bool(WHEEL_URL and WHEEL_SHA256)
+    return _PIN.published
 
 
-def status() -> dict:
+def status() -> dict[str, object]:
     return {
         "package": PACKAGE,
         "version": VERSION,
@@ -67,91 +40,23 @@ def status() -> dict:
 
 
 def wheel_requirement() -> str:
-    """PEP 508 direct reference with digest for pip. Fails until published."""
-    if not published():
-        raise RuntimeError(
-            f"agent-session-control {VERSION} has no published artifact yet; "
-            "the coordinator publishes the versioned wheel first (see module docstring). "
-            "Development may install the local test wheel (see test-wheel-install), but the "
-            "final Corral dependency must be a versioned immutable artifact."
-        )
-    assert WHEEL_URL is not None and WHEEL_SHA256 is not None
-    return f"{PACKAGE} @ {WHEEL_URL}#sha256={WHEEL_SHA256}"
+    return _PIN.wheel_requirement()
 
 
 def homebrew_resource_block() -> str:
-    """Ruby ``resource "agent-session-control"`` block for the Homebrew formula generator."""
-    assert WHEEL_URL is not None and WHEEL_SHA256 is not None
-    return (
-        f'  resource "{PACKAGE}" do\n'
-        f'    url "{WHEEL_URL}"\n'
-        f'    sha256 "{WHEEL_SHA256}"\n'
-        "  end"
-    )
+    return _PIN.homebrew_resource_block()
 
 
 def uv_source_table() -> str:
-    """``[tool.uv.sources]`` block derived from this pin for Corral's pyproject.
-
-    Canonical direction: this module owns the pin; ``pyproject.toml`` mirrors
-    the generated block verbatim. Fails until the artifact is published so no
-    placeholder URL ever lands in the manifest.
-    """
-    if not published():
-        raise RuntimeError("no published agent-session-control artifact to derive a uv source from yet")
-    assert WHEEL_URL is not None
-    return f'[tool.uv.sources]\n{PACKAGE} = {{ url = "{WHEEL_URL}" }}\n'
+    return _PIN.uv_source_table()
 
 
 def test_wheel_path(library_root: str | None = None) -> str:
-    """Newest locally built wheel for DEV TESTING ONLY (never manifests/pins).
-
-    ``library_root`` defaults to the sibling ``AgentSessionControl`` checkout
-    next to the Corral working tree; pass it explicitly when the layout
-    differs. Raises when no built wheel exists (build one with
-    ``python -m build`` in the library checkout first).
-    """
-    from pathlib import Path
-
-    if library_root is None:
-        here = Path(__file__).resolve()  # <corral>/cli/scripts/control_dep.py
-        library_root = str(here.parents[3] / "AgentSessionControl")
-    candidates = sorted(Path(library_root, "dist").glob(f"{PACKAGE.replace('-', '_')}-*.whl"))
-    if not candidates:
-        raise RuntimeError(
-            f"no local {PACKAGE} wheel under {library_root}/dist; "
-            "build one with `python -m build` in the library checkout first. "
-            "This path is dev-testing only and must never enter manifests or pins."
-        )
-    return str(candidates[-1])
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _PIN.test_wheel_path(library_root)
 
 
 def verify_published_digests() -> None:
-    """Fail loudly if the Release asset no longer matches the pinned digest."""
-    if not published():
-        raise RuntimeError("no published agent-session-control artifact to verify yet")
-    assert WHEEL_URL is not None and WHEEL_SHA256 is not None
-    request = urllib.request.Request(WHEEL_URL, headers={"User-Agent": "corral-control-dep"})
-    last_err: Exception | None = None
-    for _ in range(3):
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                digest = hashlib.sha256(response.read()).hexdigest()
-            break
-        except Exception as exc:  # noqa: BLE001 - retry transient CDN/TLS blips
-            last_err = exc
-    else:
-        raise RuntimeError(f"download failed: {WHEEL_URL} ({last_err})")
-    if digest != WHEEL_SHA256:
-        raise RuntimeError(f"wheel sha256 mismatch: got {digest}, want {WHEEL_SHA256}")
+    _PIN.verify_published_digests()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -166,12 +71,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--library-root", default=None, help="Library checkout root (test-wheel only)")
     args = parser.parse_args(argv)
     if args.field == "status":
-        info = status()
-        print(
-            f"package={info['package']} version={info['version']} "
-            f"published={info['published']} url={info['wheel_url']} sha256={info['wheel_sha256']}"
-        )
-        return 0 if info["published"] else 3
+        print(_PIN.status_line())
+        return 0 if _PIN.published else 3
     if args.field == "json":
         print(json.dumps(status()))
         return 0

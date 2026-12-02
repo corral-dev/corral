@@ -2376,6 +2376,7 @@ class SessionHub:
 
     def session_detail(self, key: str) -> dict:
         from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import discover_runtime_models
 
         session = self.require_session(key)
         payload = self.session_payload(session, self._layout())
@@ -2388,6 +2389,14 @@ class SessionHub:
             payload["model"] = model
         if reasoning_level:
             payload["reasoning_level"] = reasoning_level
+        catalog = discover_runtime_models(
+            str(session.get("source") or ""),
+            current_model=model,
+            current_effort=reasoning_level,
+            allow_blocking=False,
+        )
+        if catalog.get("can_switch_model") or catalog.get("can_switch_effort"):
+            payload["model_catalog"] = catalog
         return payload
 
     def session_skills(self, key: str, *, query: str = "", limit: int = 50) -> dict:
@@ -2407,6 +2416,117 @@ class SessionHub:
         cwd = str(session.get("cwd") or "")
         return {
             "files": list_workspace_files(cwd, query=query, limit=limit),
+        }
+
+    def session_models(self, key: str) -> dict:
+        from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import discover_runtime_models
+
+        session = self.require_session(key)
+        runtime_id = str(session.get("source") or "")
+        current_model, current_effort = resolve_session_model(session)
+        return discover_runtime_models(
+            runtime_id,
+            current_model=current_model,
+            current_effort=current_effort,
+        )
+
+    def set_session_model(
+        self,
+        key: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        osc_report: bytes | None = None,
+    ) -> dict:
+        from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import (
+            build_live_slash_commands,
+            build_resume_extra_argv,
+            normalize_runtime_selection,
+            record_switch_override,
+            validate_switch_value,
+        )
+
+        try:
+            clean_model = validate_switch_value(model, field="model")
+            clean_effort = validate_switch_value(effort, field="effort")
+        except ValueError as exc:
+            raise ActionError("usage_error", str(exc)) from exc
+        if clean_model is None and clean_effort is None:
+            raise ActionError("usage_error", "model or effort is required")
+
+        session = self.require_session(key)
+        if is_shell_session(session):
+            raise ActionError("usage_error", t("remote.err.restart_not_supported"))
+        runtime = self._runtime_of(session)
+        if runtime.id not in ACTIVE_RUNTIME_IDS:
+            raise ActionError("usage_error", t("remote.err.restart_not_supported"))
+
+        canonical = session_key(session)
+        raw_current_model, raw_current_effort = resolve_session_model(session)
+        current_model, current_effort = normalize_runtime_selection(
+            runtime.id, raw_current_model, raw_current_effort
+        )
+        target_model = clean_model if clean_model is not None else current_model
+        target_effort = clean_effort if clean_effort is not None else current_effort
+
+        attention = str(session.get("attention_kind") or "none")
+        if attention == "working":
+            raise ActionError(
+                "unavailable",
+                "Wait for the current turn to finish before switching model or effort.",
+            )
+
+        name = str(session.get("keepalive_name") or "")
+        is_hosted_alive = bool(name and embed.pane_liveness(name) == "alive")
+        slash_cmds = (
+            build_live_slash_commands(runtime.id, model=clean_model, effort=clean_effort)
+            if is_hosted_alive
+            else None
+        )
+        if slash_cmds:
+            for idx, cmd in enumerate(slash_cmds):
+                if idx > 0:
+                    time.sleep(0.25)
+                if not embed.paste(name, cmd):
+                    raise ActionError("unavailable", t("remote.err.send_failed"))
+                time.sleep(0.05)
+                if not embed.send_key(name, "Enter"):
+                    raise ActionError("unavailable", t("remote.err.send_failed"))
+        else:
+            extra_argv = build_resume_extra_argv(
+                runtime.id,
+                model=target_model,
+                effort=target_effort,
+                changed_model=clean_model,
+                changed_effort=clean_effort,
+            )
+            if not extra_argv:
+                raise ActionError(
+                    "usage_error",
+                    f"{runtime.display_name} does not support switching this parameter.",
+                )
+            with self._restart_lock_for(canonical):
+                if is_hosted_alive:
+                    self._restart_locked(
+                        canonical,
+                        runtime.id,
+                        osc_report=osc_report,
+                        extra_argv=extra_argv,
+                    )
+                else:
+                    self._resume_locked(
+                        canonical,
+                        osc_report=osc_report,
+                        extra_argv=extra_argv,
+                    )
+
+        record_switch_override(session, model=target_model, effort=target_effort)
+        return {
+            "ok": True,
+            "model": target_model,
+            "reasoning_level": target_effort,
         }
 
     def messages(
@@ -3085,8 +3205,16 @@ class SessionHub:
         broker = getattr(self, "_live_stream", None)
         active_streams = broker.active_streams(canonical) if broker is not None else []
         from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import discover_runtime_models
 
         model, reasoning_level = resolve_session_model(session)
+        catalog = discover_runtime_models(
+            str(session.get("source") or ""),
+            current_model=model,
+            current_effort=reasoning_level,
+            allow_blocking=False,
+        )
+        has_catalog = bool(catalog.get("can_switch_model") or catalog.get("can_switch_effort"))
         if after_seq is not None and replayed is not None:
             page = _replay_page(
                 replayed,
@@ -3099,6 +3227,8 @@ class SessionHub:
                 page["model"] = model
             if reasoning_level:
                 page["reasoning_level"] = reasoning_level
+            if has_catalog:
+                page["model_catalog"] = catalog
             if active_streams:
                 page["active_streams"] = active_streams
             return page
@@ -3114,6 +3244,8 @@ class SessionHub:
             page["model"] = model
         if reasoning_level:
             page["reasoning_level"] = reasoning_level
+        if has_catalog:
+            page["model_catalog"] = catalog
         if active_streams:
             page["active_streams"] = active_streams
         return page
@@ -4545,7 +4677,13 @@ class SessionHub:
         name = str(probe.get("keepalive_name") or "")
         return name if name and embed.pane_liveness(name) == "alive" else None
 
-    def _resume_locked(self, canonical: str, *, osc_report: bytes | None = None) -> dict:
+    def _resume_locked(
+        self,
+        canonical: str,
+        *,
+        osc_report: bytes | None = None,
+        extra_argv: tuple[str, ...] = (),
+    ) -> dict:
         session = self.require_session(canonical)
         name = str(session.get("keepalive_name") or "")
         if name:
@@ -4567,6 +4705,11 @@ class SessionHub:
             plan = runtime.build_resume_plan(session)
         except LaunchError as exc:
             raise ActionError("unavailable", t("remote.err.cannot_native_resume", error=exc)) from exc
+        if extra_argv:
+            from corral.models import LaunchPlan
+            from corral.remote.model_switch import apply_switch_argv
+
+            plan = LaunchPlan(apply_switch_argv(runtime.id, plan.argv, extra_argv), plan.cwd)
         adopted = self._adopt_foreign_host(session)
         if adopted:
             # Another process (TUI, phone service or a delegation supervisor)
@@ -4634,7 +4777,14 @@ class SessionHub:
         with self._restart_lock_for(canonical):
             return self._restart_locked(canonical, runtime.id, osc_report=osc_report)
 
-    def _restart_locked(self, canonical: str, runtime_id: str, *, osc_report: bytes | None = None) -> dict:
+    def _restart_locked(
+        self,
+        canonical: str,
+        runtime_id: str,
+        *,
+        osc_report: bytes | None = None,
+        extra_argv: tuple[str, ...] = (),
+    ) -> dict:
         """锁内重启：重读当前绑定（并发期间会话可能已变），杀旧后起新。"""
         current = self.store.find_session(canonical)
         if current is None:
@@ -4651,6 +4801,11 @@ class SessionHub:
             raise ActionError(
                 "unavailable", t("remote.err.cannot_restart", error=exc)
             ) from exc
+        if extra_argv:
+            from corral.models import LaunchPlan
+            from corral.remote.model_switch import apply_switch_argv
+
+            plan = LaunchPlan(apply_switch_argv(runtime_id, plan.argv, extra_argv), plan.cwd)
         # 杀旧 best-effort，但必须验死：旧 pane 还活着就拒绝，绝不能把
         # 同名复用回来的旧进程当成“已重启”返回（那会静默假装成功）。
         # 尺寸沿用旧 pane 的真实几何（组身份=同 tmux 名 + 同会话键改挂，

@@ -78,6 +78,9 @@ class RemoteDaemon:
         # mistakes a just-started current host for an outdated one.
         remote_config.write_status_snapshot({"updated_at": time.time(), "version": __version__})
         # 开关语义：`on` 要立刻看到 pid。先落盘再扫盘，首轮扫描再久也不挡住开。
+        from corral.remote.model_switch import warm_model_catalogs
+
+        warm_model_catalogs()
         remote_config.write_pid()
         observe.event("remote_started", host=self.state.host_name)
 

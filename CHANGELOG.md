@@ -6,6 +6,16 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.10
+
+### English
+
+- Terminal input now uses the shared verified implementation in `agent-session-control` `0.1.5`: paste, key send, injection-result classification, tri-state liveness and the per-pane cross-process input lock no longer have a second Corral implementation. Paste text travels on stdin (not in process argv), an authoritatively missing server reads as `dead`, timeouts stay `unknown`, and the existing pane lock file is kept so an in-place upgrade never splits the lock namespace with a still-running older build.
+
+### 简体中文
+
+- 终端输入改为消费 `agent-session-control` `0.1.5` 的共享已验证实现：粘贴、按键发送、注入结果分类、存活三态与每 pane 跨进程输入锁不再有第二套 Corral 实现。粘贴正文经 stdin 传递（不再出现在进程 argv），服务器权威不存在时判 `dead`，超时仍为 `unknown`；沿用既有 pane 锁文件，原地升级期间新旧进程仍排在同一把锁上。
+
 ## 1.0.9
 
 ### English

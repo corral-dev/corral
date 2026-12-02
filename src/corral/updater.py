@@ -406,13 +406,13 @@ def _select_sesskit_wheel(platform_name: str | None = None) -> tuple[str, str, s
 _SESSKIT_WHEEL_NAME, _SESSKIT_WHEEL_URL, _SESSKIT_WHEEL_SHA256 = _select_sesskit_wheel()
 
 # ---- agent-session-control 预装：同样尚未上 PyPI，权威是 scripts/control_dep.py ----
-_CONTROL_VERSION = "0.1.4"
+_CONTROL_VERSION = "0.1.5"
 _CONTROL_WHEEL_NAME = f"agent_session_control-{_CONTROL_VERSION}-py3-none-any.whl"
 _CONTROL_WHEEL_URL = (
     f"https://github.com/x0c/agent-session-control/releases/download/"
     f"v{_CONTROL_VERSION}/{_CONTROL_WHEEL_NAME}"
 )
-_CONTROL_WHEEL_SHA256 = "780062cff852f6adef82c94a7057f7d95c8d8cd8768e1e96a1bfa4c9b8ea2392"
+_CONTROL_WHEEL_SHA256 = "5d06e6ad0207646f953d2c32fbe84d79c12947085d09fb5360995bca6cabbba4"
 
 
 def sesskit_wheel_requirement(platform_name: str | None = None) -> str:

@@ -116,12 +116,10 @@ def _resolve_python(spec: str | None = None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import sesskit_dep
+    import dep_pins
 
-    try:
-        import control_dep
-    except ImportError:
-        control_dep = None  # type: ignore[assignment]
+    sesskit_pin = dep_pins.SESSKIT
+    control_pin = dep_pins.CONTROL
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -131,18 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    sesskit_dep.verify_published_digests()
-    if control_dep is not None:
-        try:
-            control_requirement = control_dep.wheel_requirement()
-        except RuntimeError:
-            control_requirement = None  # unpublished: skipped below, never invented
+    dep_pins.verify_all_published()
+    if control_pin.published:
+        control_requirement: str | None = control_pin.wheel_requirement()
     else:
-        control_requirement = None
+        control_requirement = None  # unpublished: skipped below, never invented
     python = _resolve_python(
-        control_dep.REQUIRES_PYTHON
-        if control_dep is not None and control_requirement is not None
-        else None
+        control_pin.requires_python if control_requirement is not None else None
     )
 
     env = _clean_env()
@@ -153,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         pip = [str(py), "-m", "pip"]
         _run([*pip, "install", "--upgrade", "pip"], env=env)
-        _run([*pip, "install", sesskit_dep.wheel_requirement()], env=env)
+        _run([*pip, "install", sesskit_pin.wheel_requirement()], env=env)
         if control_requirement is not None:
             _run([*pip, "install", control_requirement], env=env)
         else:

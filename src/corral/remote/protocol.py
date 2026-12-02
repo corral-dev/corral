@@ -239,6 +239,8 @@ CAPABILITY_QUOTAS = "quotas"
 CAPABILITY_PLUGIN_MANAGEMENT = "plugin_management"
 # Host exposes composer completions (session.skills, session.files) and session model/effort metadata.
 CAPABILITY_COMPOSER_COMPLETIONS = "composer_completions"
+# Host exposes runtime-native model & reasoning effort discovery and switching (session.models, session.setModel).
+CAPABILITY_SESSION_MODEL_SWITCH = "session_model_switch"
 M_PAIR = "pair"                      # 用一次性配对码完成配对
 M_PUSH_REGISTER = "push.register"    # 上报推送令牌
 M_COMMAND_STATUS = "command.status"  # 只读：按 command_id 查回执（含 unseen）
@@ -256,6 +258,10 @@ M_SESSION_USER_PROMPTS = "session.userPrompts"
 M_SESSION_SKILLS = "session.skills"
 # Read-only: {key, q?, limit?} → workspace files under session cwd for `@` composer picker.
 M_SESSION_FILES = "session.files"
+# Read-only: {key} → available models, reasoning efforts, and switch capability for this session.
+M_SESSION_MODELS = "session.models"
+# Write-only: {key, model?, effort?} → switch model and/or reasoning effort via runtime-native path.
+M_SESSION_SET_MODEL = "session.setModel"
 M_SESSION_WATCH = "session.watch"
 M_SESSION_UNWATCH = "session.unwatch"
 M_SESSION_MARK_READ = "session.markRead"

@@ -310,9 +310,14 @@ def _file_sig(path: str) -> tuple[int, int] | None:
 
 
 def resolve_session_model(raw_session: dict[str, Any] | None) -> tuple[str | None, str | None]:
-    """Cached wrapper over ``sesskit.load_session_model`` for remote payloads."""
+    """Cached wrapper over ``sesskit.load_session_model`` with recent switch override."""
     if not isinstance(raw_session, dict):
         return (None, None)
+    from corral.remote.model_switch import get_switch_override
+
+    override = get_switch_override(raw_session)
+    if override is not None:
+        return override
     path = str(raw_session.get("path") or "")
     sid = str(raw_session.get("id") or "")
     cache_key = (str(raw_session.get("source") or ""), f"{path}#{sid}")
@@ -328,6 +333,17 @@ def resolve_session_model(raw_session: dict[str, Any] | None) -> tuple[str | Non
     info = load_session_model(raw_session)
     model = info.model
     effort = info.reasoning_level
+    if (
+        str(raw_session.get("source") or "").strip().lower() == "antigravity"
+        and isinstance(model, str)
+        and effort is None
+    ):
+        # Normalize `"Gemini 4 Neon (Medium)"` -> `("Gemini 4 Neon", "medium")`
+        # so the composer footer and effort picker stay aligned across runtimes.
+        m = re.match(r"^(.+?)\s*\((low|medium|high|xhigh|max)\)$", model.strip(), re.IGNORECASE)
+        if m:
+            model = m.group(1).strip()
+            effort = m.group(2).lower()
     with _model_cache_lock:
         if len(_model_cache) > 512:
             _model_cache.clear()
