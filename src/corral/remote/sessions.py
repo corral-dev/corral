@@ -2375,13 +2375,39 @@ class SessionHub:
         return transcript
 
     def session_detail(self, key: str) -> dict:
+        from corral.remote.composer_completions import resolve_session_model
+
         session = self.require_session(key)
         payload = self.session_payload(session, self._layout())
         runtime = self._runtime_of(session)
         payload["runtime_name"] = getattr(runtime, "display_name", "")
         payload["resumable"] = self._resumable(runtime, session)
         payload["history_path"] = session.get("path") or ""
+        model, reasoning_level = resolve_session_model(session)
+        if model:
+            payload["model"] = model
+        if reasoning_level:
+            payload["reasoning_level"] = reasoning_level
         return payload
+
+    def session_skills(self, key: str, *, query: str = "", limit: int = 50) -> dict:
+        from corral.remote.composer_completions import list_session_skills
+
+        session = self.require_session(key)
+        runtime = str(session.get("source") or "")
+        cwd = str(session.get("cwd") or "")
+        return {
+            "skills": list_session_skills(runtime, cwd, query=query, limit=limit),
+        }
+
+    def session_files(self, key: str, *, query: str = "", limit: int = 20) -> dict:
+        from corral.remote.composer_completions import list_workspace_files
+
+        session = self.require_session(key)
+        cwd = str(session.get("cwd") or "")
+        return {
+            "files": list_workspace_files(cwd, query=query, limit=limit),
+        }
 
     def messages(
         self,
@@ -3058,6 +3084,9 @@ class SessionHub:
         self._sync_opencode_live_watches()
         broker = getattr(self, "_live_stream", None)
         active_streams = broker.active_streams(canonical) if broker is not None else []
+        from corral.remote.composer_completions import resolve_session_model
+
+        model, reasoning_level = resolve_session_model(session)
         if after_seq is not None and replayed is not None:
             page = _replay_page(
                 replayed,
@@ -3066,6 +3095,10 @@ class SessionHub:
                 total=len(transcript.messages),
             )
             page.update(attention=self.session_payload(session)["attention"], live=bool(session.get("live")))
+            if model:
+                page["model"] = model
+            if reasoning_level:
+                page["reasoning_level"] = reasoning_level
             if active_streams:
                 page["active_streams"] = active_streams
             return page
@@ -3077,6 +3110,10 @@ class SessionHub:
         )
         page["resume"] = "tail"
         page.update(attention=self.session_payload(session)["attention"], live=bool(session.get("live")))
+        if model:
+            page["model"] = model
+        if reasoning_level:
+            page["reasoning_level"] = reasoning_level
         if active_streams:
             page["active_streams"] = active_streams
         return page

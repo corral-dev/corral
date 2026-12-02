@@ -237,6 +237,8 @@ CAPABILITY_CHAT_STREAMING = "chat_streaming"
 CAPABILITY_QUOTAS = "quotas"
 # Host exposes plugin.* lifecycle RPCs and CH_PLUGINS / CH_CAPABILITIES events.
 CAPABILITY_PLUGIN_MANAGEMENT = "plugin_management"
+# Host exposes composer completions (session.skills, session.files) and session model/effort metadata.
+CAPABILITY_COMPOSER_COMPLETIONS = "composer_completions"
 M_PAIR = "pair"                      # 用一次性配对码完成配对
 M_PUSH_REGISTER = "push.register"    # 上报推送令牌
 M_COMMAND_STATUS = "command.status"  # 只读：按 command_id 查回执（含 unseen）
@@ -250,6 +252,10 @@ M_SESSION_TOOL_DETAIL = "session.toolDetail"
 M_SESSION_PROMPTS = "session.prompts"
 # Read-only: {key} → every human prompt of the session, oldest first (Your prompts).
 M_SESSION_USER_PROMPTS = "session.userPrompts"
+# Read-only: {key, q?, limit?} → runtime-visible skills for `/` composer picker.
+M_SESSION_SKILLS = "session.skills"
+# Read-only: {key, q?, limit?} → workspace files under session cwd for `@` composer picker.
+M_SESSION_FILES = "session.files"
 M_SESSION_WATCH = "session.watch"
 M_SESSION_UNWATCH = "session.unwatch"
 M_SESSION_MARK_READ = "session.markRead"

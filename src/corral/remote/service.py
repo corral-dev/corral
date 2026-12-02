@@ -64,6 +64,8 @@ _READONLY_METHODS = frozenset(
         protocol.M_SESSION_MESSAGES,
         protocol.M_SESSION_PROMPTS,
         protocol.M_SESSION_USER_PROMPTS,
+        protocol.M_SESSION_SKILLS,
+        protocol.M_SESSION_FILES,
         protocol.M_SESSION_WATCH,
         protocol.M_SESSION_UNWATCH,
         protocol.M_SCREEN_WATCH,
@@ -212,6 +214,8 @@ _CONCURRENT_READ_METHODS = frozenset(
         protocol.M_SESSION_TOOL_DETAIL,
         protocol.M_SESSION_PROMPTS,
         protocol.M_SESSION_USER_PROMPTS,
+        protocol.M_SESSION_SKILLS,
+        protocol.M_SESSION_FILES,
         protocol.M_MEDIA_IMAGE,
         protocol.M_MEDIA_FILE,
         protocol.M_SEARCH,
@@ -1439,6 +1443,7 @@ class RemoteService:
                 protocol.CAPABILITY_CHAT_STREAMING: True,
                 protocol.CAPABILITY_QUOTAS: self._subswap_plugin_enabled(),
                 protocol.CAPABILITY_PLUGIN_MANAGEMENT: True,
+                protocol.CAPABILITY_COMPOSER_COMPLETIONS: True,
                 "plugins": self._remote_plugin_capabilities(),
             },
         }
@@ -1545,6 +1550,20 @@ class RemoteService:
 
     def _session_user_prompts(self, connection: Connection, params: dict):
         return self.hub.user_prompts(_key(params))
+
+    def _session_skills(self, connection: Connection, params: dict):
+        return self.hub.session_skills(
+            _key(params),
+            query=str(params.get("q") or ""),
+            limit=_int_param(params, "limit", 50, max_value=200),
+        )
+
+    def _session_files(self, connection: Connection, params: dict):
+        return self.hub.session_files(
+            _key(params),
+            query=str(params.get("q") or ""),
+            limit=_int_param(params, "limit", 20, max_value=100),
+        )
 
     def _session_tool_detail(self, connection: Connection, params: dict):
         tool_raw = params.get("tool_id")
@@ -2607,6 +2626,8 @@ _HANDLERS = {
     protocol.M_MEDIA_FILE: RemoteService._media_file,
     protocol.M_SESSION_PROMPTS: RemoteService._session_prompts,
     protocol.M_SESSION_USER_PROMPTS: RemoteService._session_user_prompts,
+    protocol.M_SESSION_SKILLS: RemoteService._session_skills,
+    protocol.M_SESSION_FILES: RemoteService._session_files,
     protocol.M_SESSION_WATCH: RemoteService._session_watch,
     protocol.M_SESSION_UNWATCH: RemoteService._session_unwatch,
     protocol.M_SESSION_MARK_READ: RemoteService._session_mark_read,

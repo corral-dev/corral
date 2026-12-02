@@ -602,6 +602,8 @@ class WhitelistTests(unittest.TestCase):
                 protocol.M_SESSION_TOOL_DETAIL,
                 protocol.M_SESSION_PROMPTS,
                 protocol.M_SESSION_USER_PROMPTS,
+                protocol.M_SESSION_SKILLS,
+                protocol.M_SESSION_FILES,
                 protocol.M_MEDIA_IMAGE,
                 protocol.M_MEDIA_FILE,
                 protocol.M_SEARCH,

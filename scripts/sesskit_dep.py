@@ -17,7 +17,7 @@ import sys
 import urllib.request
 
 # --- single source of truth -------------------------------------------------
-VERSION = "0.3.17"
+VERSION = "0.3.18"
 TAG = f"v{VERSION}"
 REPO = "x0c/sesskit"
 PURE_WHEEL_NAME = f"sesskit-{VERSION}-py3-none-any.whl"
@@ -29,10 +29,10 @@ MACOS_WHEEL_NAME = (
 MACOS_WHEEL_URL = f"https://github.com/{REPO}/releases/download/{TAG}/{MACOS_WHEEL_NAME}"
 SDIST_NAME = f"sesskit-{VERSION}.tar.gz"
 SDIST_URL = f"https://github.com/{REPO}/releases/download/{TAG}/{SDIST_NAME}"
-# SHA-256 for the SessKit v0.3.17 release assets.
-PURE_WHEEL_SHA256 = "0586d528334eaa473ae667ba220b6a5a617505f0c729a8ee4438de4b4644a8f2"
-MACOS_WHEEL_SHA256 = "17b104e63c0135c006b46db37be90da5917bbd538026b3abc9164a358ec6223a"
-SDIST_SHA256 = "7909c9685bd5bfabab9c3506fa39d7ec144fe5dbcfdf9a360848fe01d8a78c89"
+# SHA-256 for the SessKit v0.3.18 release assets.
+PURE_WHEEL_SHA256 = "4dbaba47e103f900d4056ca23da5305e30e5bc42db4cf93d630d3d52956f935d"
+MACOS_WHEEL_SHA256 = "392723a29d0a5ad43f34091cc40a3fecbaa4f95a866233558d1a5bf096b0f572"
+SDIST_SHA256 = "092fd2f600261efc9f34a8dad51201902a3a64b1187ab5dda8a6252d93fe157d"
 # Minimum version declared in Corral's pyproject.toml dependencies.
 REQUIRES = f"sesskit>={VERSION}"
 

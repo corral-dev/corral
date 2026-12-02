@@ -6,6 +6,16 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.9
+
+### English
+
+- Add read-only composer completion RPCs (`session.skills` and `session.files`) and forward native session model and reasoning effort from SessKit `0.3.18` on session snapshots and details.
+
+### 简体中文
+
+- 新增只读输入框补全接口（`session.skills` 与 `session.files`），并在会话快照与详情中透传 SessKit `0.3.18` 提取的原生模型名称与思维链强度。
+
 ## 1.0.8
 
 ### English
