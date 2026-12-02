@@ -710,15 +710,20 @@ def _get_catalog(runtime_id: str, *, allow_blocking: bool = True) -> list[dict[s
         return []
 
     now = time.time()
+    cached_models: list[dict[str, Any]] | None = None
+    needs_refresh = False
     with _catalog_lock:
         if adapter.use_disk_cache:
             _load_disk_cache_locked()
         hit = _catalog_cache.get(rt)
         if hit is not None and hit[1]:
-            age = now - hit[0]
-            if age >= _CATALOG_TTL_SEC:
-                _refresh_runtime_async(rt, adapter)
-            return list(hit[1])
+            cached_models = list(hit[1])
+            needs_refresh = (now - hit[0]) >= _CATALOG_TTL_SEC
+
+    if cached_models is not None:
+        if needs_refresh:
+            _refresh_runtime_async(rt, adapter)
+        return cached_models
 
     # For fast local adapters (codex JSON, claude static), inline read is <2ms.
     # For subprocess adapters (agy, pi, cursor), non-blocking callers kick off async warm.

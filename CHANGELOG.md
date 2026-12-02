@@ -6,6 +6,16 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.11
+
+### English
+
+- Fix a self-deadlock in the remote daemon's model catalog cache (`_get_catalog`) when a 6-hour cached catalog expires and triggers a background refresh while still holding `_catalog_lock`, which previously stalled `session.watch`, `session.get`, and `session.models` for remote clients.
+
+### 简体中文
+
+- 修复远程常驻服务模型目录缓存（`_get_catalog`）在 6 小时 TTL 过期触发后台刷新时未先释放 `_catalog_lock` 导致的自死锁，解决过期后远程客户端 `session.watch`、`session.get` 与 `session.models` 永久卡死不刷新的问题。
+
 ## 1.0.10
 
 ### English
