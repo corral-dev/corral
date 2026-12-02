@@ -225,6 +225,39 @@ class SubmitSendTests(unittest.TestCase):
         self.assertIn('corral send opencode:ses_abc "<your reply>" --on-busy queue', saved["spec"]["prompt"])
         self.assertIn("--until delivered --timeout 125", saved["spec"]["prompt"])
 
+    def test_retry_preserves_original_wire_text_after_footer_upgrade(self):
+        args = _submit_args(if_version=self._version(), from_agent="opencode:ses_abc")
+        with mock.patch.object(control, "agent_footer", return_value="[Corral] historical footer"):
+            first = control_cli.cmd_submit(args, None)["data"]["run"]["run_id"]
+        saved = RunStore().get(first, private=True)["spec"]["prompt"]
+        retry = control_cli.cmd_submit(args, None)["data"]["run"]["run_id"]
+        self.assertEqual(retry, first)
+        self.assertEqual(RunStore().get(first, private=True)["spec"]["prompt"], saved)
+        args.no_reply_footer = True
+        with self.assertRaises(ControlError) as caught:
+            control_cli.cmd_submit(args, None)
+        self.assertEqual(caught.exception.code, "idempotency_conflict")
+
+    def test_retry_cannot_turn_historical_footer_into_user_text(self):
+        args = _submit_args(if_version=self._version(), from_agent="opencode:ses_abc")
+        with mock.patch.object(control, "agent_footer", return_value="[Corral] historical footer"):
+            control_cli.cmd_submit(args, None)
+        args.prompt += "\n\n[Corral] historical footer"
+        args.no_reply_footer = True
+        with self.assertRaises(ControlError) as caught:
+            control_cli.cmd_submit(args, None)
+        self.assertEqual(caught.exception.code, "idempotency_conflict")
+
+    def test_retry_rejects_footer_policy_change_when_body_looks_like_footer(self):
+        args = _submit_args(if_version=self._version(), from_agent="opencode:ses_abc", no_reply_footer=True,
+                            prompt="x\n\n[Corral] user-supplied content")
+        control_cli.cmd_submit(args, None)
+        args.prompt = "x"
+        args.no_reply_footer = False
+        with self.assertRaises(ControlError) as caught:
+            control_cli.cmd_submit(args, None)
+        self.assertEqual(caught.exception.code, "idempotency_conflict")
+
     def test_submit_detects_the_calling_agent(self):
         os.environ["CODEX_THREAD_ID"] = "thread-7"
         data = control_cli.cmd_submit(_submit_args(if_version=self._version()), None)["data"]

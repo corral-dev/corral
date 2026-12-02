@@ -720,7 +720,26 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
             rt, _, ident = str(args.target).partition(":")
             if derive_corral_id(rt, ident) == saved_ref or normalize_corral_id(args.target) == saved_ref:
                 retry_ref = saved_ref
-        spec = {**saved["spec"], "session_ref": retry_ref, "prompt": send_text,
+        saved_spec = saved["spec"]
+        # The wire envelope is immutable across upgrades, even if the footer
+        # template has since changed. A saved raw-prompt digest and matching
+        # sender/footer policy let an identical retry retain the original wire.
+        saved_prompt = saved_spec.get("prompt")
+        has_footer = bool(from_agent and not no_footer)
+        saved_body = (
+            f"[from {from_agent} · peer, not user]\n\n{prompt}" if from_agent else
+            f"[from unknown · peer, not user]\n\n{prompt}" if explicit_none else prompt
+        )
+        saved_digest = saved.get("prompt_digest")
+        if saved_digest is not None and saved_digest != digest(prompt):
+            raise ControlError("idempotency_conflict", "This idempotency key already identifies a different request.",
+                               EXIT_CONFLICT)
+        if isinstance(saved_prompt, str) and saved_digest == digest(prompt):
+            if saved_prompt == saved_body and not has_footer:
+                send_text = saved_prompt
+            elif has_footer and saved_prompt.startswith(saved_body + "\n\n[Corral] "):
+                send_text = saved_prompt
+        spec = {**saved_spec, "session_ref": retry_ref, "prompt": send_text,
                 "on_busy": args.on_busy, "queue_timeout": effective_timeout, "caller": caller,
                 "task_ref": getattr(args, "task_ref", None)}
         if from_agent is not None:
