@@ -2054,7 +2054,7 @@ COMMANDS = [
             {"flags": ["--prompt-file"], "kwargs": {"help": "Read the message from a UTF-8 file, or - for piped stdin"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--from-agent"], "kwargs": {"help": "Sender runtime:id; omitted = the calling agent is detected automatically, none = send unattributed"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--no-reply-footer"], "kwargs": {"action": "store_true", "help": "Omit the default reply instruction (the sender header is still sent)"}},  # noqa: E501 - COMMANDS 数据表
-            {"flags": ["--ask", "--report-back"], "kwargs": {"dest": "report_back", "action": "store_true", "help": "Deliver the receiver's final answer back into your session once its turn ends (off by default)"}},  # noqa: E501 - COMMANDS 数据表
+            {"flags": ["--ask", "--report-back"], "kwargs": {"dest": "report_back", "action": "store_true", "help": "Queue the receiver's final answer back when its turn ends; the reply can expire (off by default)"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--no-report-back"], "kwargs": {"action": "store_true", "help": "Keep report-back disabled even if --ask/--report-back is passed (default)"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--on-busy"], "kwargs": {"choices": ["queue", "steer", "reject"], "default": "reject", "help": "Busy receiver: reject (default), or queue explicitly (steer is refused for peer sends)"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--queue-timeout"], "kwargs": {"type": int, "default": 120, "help": "Seconds a queued message may wait for a busy receiver (1-120; default 120)"}},  # noqa: E501 - COMMANDS 数据表
@@ -2068,8 +2068,9 @@ COMMANDS = [
             "run.from_agent": "Sender named in the message header (runtime:id); null when the caller is not a detectable agent",  # noqa: E501 - COMMANDS 数据表
             "target": "Resolved receiver with control mode (hosted / resume); external sessions are refused",
             "message format": "[from <runtime:id> · peer, not user], blank line, message; report-back stays off by default (showing a corral send footer), while --ask/--report-back adds an explicit auto-reply notice; historical W2 headers remain parsed; --from-agent none writes '[from unknown · peer, not user]', and a run create brief is never wrapped",  # noqa: E501 - COMMANDS 数据表
-            "delivery_note": "Where the answer will come from: back into the sender as a new message (--ask/--report-back), or run wait / run result",  # noqa: E501 - COMMANDS 数据表
-            "run.report_back": "null until the receiver's turn settles, then {state: sent, run_id}, {state: failed, code, message}, or {state: suppressed, reason} for interrupted/unknown/answer-less turns that never wake the sender",  # noqa: E501 - COMMANDS 数据表
+            "delivery_note": "Accepted is not delivered; wait for native_recorded or rejected and check the callback separately",  # noqa: E501 - COMMANDS 数据表
+            "run.report_back": "null until the receiver's turn settles, then {state: sent, run_id}, {state: failed, code, message}, or {state: suppressed, reason}; sent only means local admission",  # noqa: E501 - COMMANDS 数据表
+            "run.report_back_delivery": "When a callback was admitted, its current run_id, delivery, execution and error; a missing record has unknown delivery",  # noqa: E501 - COMMANDS 数据表
         },
     },
     {
@@ -2206,6 +2207,7 @@ COMMANDS = [
             {"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON and fewer fields"}},
         ],
         "fields": {
+            "report_back_delivery": "When a callback was admitted, its current run_id, delivery, execution and error; a missing record has unknown delivery",  # noqa: E501 - COMMANDS 数据表
             "run_id": "Durable handle for this delegation; keep it across restarts",
             "version": "Run version token for --if-version on message/answer/interrupt/withdraw",
             "delivery": "accepted / dispatching / input_submitted / native_recorded / rejected / unknown",
@@ -2249,7 +2251,7 @@ COMMANDS = [
         "args": [
             {"flags": ["run_ids"], "kwargs": {"nargs": "+", "help": "One or more run ids"}},
             {"flags": ["--timeout"], "kwargs": {"type": int, "default": 60, "help": "Seconds (max 600); exit 6 on deadline, the work keeps running"}},  # noqa: E501 - COMMANDS 数据表
-            {"flags": ["--until"], "kwargs": {"choices": ["actionable", "settled", "delivered"], "default": "actionable", "help": "actionable returns on settle/waiting_input/rejected/supervisor_lost; delivered returns once native_recorded or rejected"}},  # noqa: E501 - COMMANDS 数据表
+            {"flags": ["--until"], "kwargs": {"choices": ["actionable", "settled", "delivered"], "default": "actionable", "help": "delivered returns on native_recorded, rejection, settled/uncertain work, or supervisor_lost; inspect delivery"}},  # noqa: E501 - COMMANDS 数据表
             {"flags": ["--compact"], "kwargs": {"action": "store_true", "help": "Compact JSON"}},
         ],
         "fields": {"ready": "run_id -> reason it became actionable", "runs": "Compact run views"},

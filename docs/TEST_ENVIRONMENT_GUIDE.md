@@ -78,6 +78,18 @@ represents the legitimate pre-frame conversation fallback.
   machine-specific interpreter or reintroduce bare `python3` in a tmux
   launch line.
 
+## Parallel-suite asyncio diagnostics
+
+The 2026-12-02 macOS/Python 3.12 full suite passed its first 3,716-test run
+while asyncio debug mode logged UI test callbacks taking approximately
+0.10–0.60 seconds. Python's [asyncio debug mode](https://docs.python.org/3/library/asyncio-dev.html#debug-mode)
+logs callbacks exceeding its default 0.1-second threshold. The six-worker run
+was concurrent; those timings alone establish neither a production UI delay nor
+its cause. Preserve the diagnostics and, if they recur, reproduce the named
+callback in isolation and profile it before attributing or dismissing it. The
+residual risk is an unmeasured UI responsiveness issue; do not suppress the
+warnings or treat the green suite as a latency measurement.
+
 ## Archive-based Linux verification
 
 A prepared venv interpreter does not automatically place its executables on the

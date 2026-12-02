@@ -6,6 +6,7 @@ no real sessions. Covers run submit / run message only.
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -89,7 +90,8 @@ class BuildAgentTextTests(unittest.TestCase):
         self.assertEqual(
             text,
             "[from opencode:ses_abc · peer, not user]\n\ndo the thing\n\n"
-            '[Corral] Reply only if needed: corral send opencode:ses_abc "<your reply>"',
+            '[Corral] Reply only if needed: corral send opencode:ses_abc "<your reply>" --on-busy queue; '
+            "then use corral run wait <run_id> --until delivered --timeout 125 and check delivery.",
         )
         self.assertEqual(control.parse_agent_header(text), "opencode:ses_abc")
 
@@ -98,8 +100,8 @@ class BuildAgentTextTests(unittest.TestCase):
         self.assertEqual(
             text,
             "[from pi:p1 · peer, not user]\n\ncheck\n\n"
-            "[Corral] Your final answer auto-replies to pi:p1; "
-            "finish your turn without sending another reply.",
+            "[Corral] Your final answer auto-replies to pi:p1; address that peer only, "
+            "omit user-facing questions and private content, and do not send a separate reply.",
         )
         self.assertNotIn("corral send", text)
         self.assertEqual(control.parse_agent_header("[From agent pi:legacy via Corral]\n\nold"), "pi:legacy")
@@ -220,7 +222,8 @@ class SubmitSendTests(unittest.TestCase):
         saved = RunStore().get(data["run"]["run_id"], private=True)
         self.assertEqual(saved["spec"]["from_agent"], "opencode:ses_abc")
         self.assertTrue(saved["spec"]["prompt"].startswith("[from opencode:ses_abc · peer, not user]"))
-        self.assertTrue(saved["spec"]["prompt"].endswith('corral send opencode:ses_abc "<your reply>"'))
+        self.assertIn('corral send opencode:ses_abc "<your reply>" --on-busy queue', saved["spec"]["prompt"])
+        self.assertIn("--until delivered --timeout 125", saved["spec"]["prompt"])
 
     def test_submit_detects_the_calling_agent(self):
         os.environ["CODEX_THREAD_ID"] = "thread-7"
@@ -252,7 +255,8 @@ class SubmitSendTests(unittest.TestCase):
         self.assertEqual(
             saved["spec"]["prompt"],
             "[from claude:3kgdbznq · peer, not user]\n\nare you done?\n\n"
-            '[Corral] Reply only if needed: corral send claude:3kgdbznq "<your reply>"',
+            '[Corral] Reply only if needed: corral send claude:3kgdbznq "<your reply>" --on-busy queue; '
+            "then use corral run wait <run_id> --until delivered --timeout 125 and check delivery.",
         )
         self.assertNotIn("report_back", saved["spec"])
         self.assertIn("run wait", data["delivery_note"])
@@ -265,6 +269,10 @@ class SubmitSendTests(unittest.TestCase):
         self.assertIn("Your final answer auto-replies to claude:3kgdbznq", saved["spec"]["prompt"])
         self.assertNotIn("corral send", saved["spec"]["prompt"])
         self.assertIn("claude:3kgdbznq", data["delivery_note"])
+        self.assertIn("not yet delivered", data["delivery_note"])
+        self.assertIn("--until delivered --timeout 125", data["delivery_note"])
+        self.assertIn("reply can also expire", data["delivery_note"])
+        self.assertIn("user-facing questions", saved["spec"]["prompt"])
 
     def _send_args(self, **extra):
         base = dict(target="claude:s-1", message="hi", prompt_file=None, from_agent=None, no_reply_footer=False,
@@ -277,7 +285,8 @@ class SubmitSendTests(unittest.TestCase):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "me-1"
         data = control_cli.cmd_send(self._send_args(ask=True, no_report_back=True), None)["data"]
         saved = RunStore().get(data["run"]["run_id"], private=True)
-        self.assertTrue(saved["spec"]["prompt"].endswith('corral send claude:3kgdbznq "<your reply>"'))
+        self.assertIn('corral send claude:3kgdbznq "<your reply>" --on-busy queue', saved["spec"]["prompt"])
+        self.assertIn("--until delivered --timeout 125", saved["spec"]["prompt"])
         self.assertNotIn("report_back", saved["spec"])
 
     def test_unattributed_send_is_marked_and_has_no_report_back(self):
@@ -495,6 +504,17 @@ class DescribeSyncTests(unittest.TestCase):
             flags = [f for arg in self._spec(name)["args"] for f in arg["flags"]]
             self.assertIn("--from-agent", flags, name)
             self.assertIn("--no-reply-footer", flags, name)
+
+    def test_send_and_status_descriptions_explain_callback_delivery(self):
+        send_spec = self._spec("send")
+        ask = next(a for a in send_spec["args"] if "--ask" in a["flags"])
+        self.assertIn("reply can expire", ask["kwargs"]["help"])
+        self.assertIn("run.report_back_delivery", send_spec["fields"])
+        self.assertIn("report_back_delivery", self._spec("run status")["fields"])
+        plugin_path = Path(__file__).resolve().parents[1] / "plugins/a2a/describe.json"
+        plugin = next(c for c in json.loads(plugin_path.read_text())["commands"] if c["name"] == "send")
+        plugin_ask = next(a for a in plugin["args"] if "--ask" in a["flags"])
+        self.assertIn("reply can expire", plugin_ask["kwargs"]["help"])
 
     def test_read_commands_stay_flag_free(self):
         for name in (

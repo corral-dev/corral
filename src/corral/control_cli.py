@@ -315,6 +315,17 @@ def public_run(store: RunStore, record: dict, *, compact: bool = False) -> dict:
             "heartbeat_at": sup.get("heartbeat_at") if sup else None,
         },
     }
+    report = record.get("report_back") or {}
+    reply_id = report.get("run_id") if isinstance(report, dict) and report.get("state") == "sent" else None
+    if reply_id:
+        reply_view = {"run_id": reply_id, "delivery": None, "execution": None, "error": None}
+        try:
+            reply = store.get(reply_id)
+        except ControlError:
+            pass
+        else:
+            reply_view.update({key: reply.get(key) for key in ("delivery", "execution", "error")})
+        view["report_back_delivery"] = reply_view
     if diag["warnings"]:
         view["warnings"] = diag["warnings"]
     if not compact:
@@ -370,7 +381,7 @@ def _reply_lineage(store: RunStore, spec: dict) -> tuple[dict, int] | None:
         and parent.get("session_ref") == spec.get("from_agent")
         and parent.get("from_agent") == spec.get("session_ref")
         and parent.get("delivery") in {"input_submitted", "native_recorded"}
-        and parent.get("execution") not in {"failed", "interrupted", "unknown"}
+        and parent.get("execution") not in {"interrupted", "unknown"}
     )
     if not valid:
         if inferred:
@@ -501,6 +512,7 @@ def _admit(
     target: dict | None,
     *,
     warnings: list[dict] | None = None,
+    session: dict | None = None,
 ) -> dict:
     existing = store.find(key)
     if getattr(args, "dry_run", False):
@@ -562,6 +574,16 @@ def _admit(
                         hint="Observe the active run instead of sending again, or pass --on-busy queue explicitly.",
                         next_commands=[f"{_bin()} run list --target {target_ref} --active"],
                     )
+                if session is not None:
+                    from corral.control_worker import _target_busy
+
+                    if _target_busy(session, check_pane=bool(session.get("keepalive_name"))):
+                        raise ControlError(
+                            "target_busy",
+                            f"{target_ref} is executing a foreground turn.",
+                            EXIT_CONFLICT,
+                            hint="Wait for the target to become idle, or pass --on-busy queue explicitly.",
+                        )
             if _is_a2a(spec):
                 _apply_lineage(store, key, spec, initial)
             _guard_capacity(store, spec)
@@ -593,11 +615,22 @@ def _admit(
         "target": target,
         "next_commands": _next(record["run_id"]),
     }
-    if view.get("delivery") == "accepted" and view.get("mode") == "submit":
-        data["delivery_note"] = (
-            "Accepted locally and queued (not yet delivered to target). "
-            f"Confirm delivery with: {_bin()} run wait {record['run_id']} --until delivered"
-        )
+    if view.get("mode") == "submit":
+        delivery = view.get("delivery")
+        if delivery in {"accepted", "dispatching", "input_submitted"} and not view.get("settled"):
+            confirm = f"{_bin()} run wait {record['run_id']} --until delivered --timeout 125"
+            status = (
+                "Accepted locally and queued (not yet delivered to target)."
+                if delivery == "accepted" else f"Delivery is {delivery}; native recording is not yet confirmed."
+            )
+            data["delivery_note"] = f"{status} Confirm with: {confirm}; inspect delivery and error."
+            data["next_commands"].insert(0, confirm)
+        elif delivery == "native_recorded":
+            data["delivery_note"] = "The message was recorded in the target's native session history."
+        elif delivery == "rejected":
+            data["delivery_note"] = "Delivery was rejected before input; inspect the run error."
+        else:
+            data["delivery_note"] = "Delivery is unconfirmed; inspect the run status before considering a retry."
     out_warnings = list(warnings or [])
     if not confirmed:
         out_warnings.append(
@@ -674,6 +707,8 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
         )
     send_text = build_agent_text(prompt, from_agent=from_agent, no_footer=no_footer, report_back=report_back,
                                  unattributed=explicit_none)
+    explicit_parent = str(getattr(args, "reply_to", "") or "").strip()
+    new_chain = bool(getattr(args, "new_chain", False)) and not explicit_parent
     existing = store.find(key)
     if existing is not None:
         saved = store.get(existing["run_id"], private=True)
@@ -696,6 +731,12 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
             spec["report_back"] = True
         else:
             spec.pop("report_back", None)
+        spec.pop("requested_reply_to", None)
+        spec.pop("new_chain", None)
+        if explicit_parent:
+            spec["requested_reply_to"] = explicit_parent
+        elif new_chain:
+            spec["new_chain"] = True
         # Reconcile immutable input before consulting a target that may now be
         # hosted, missing or executing. A retry is not a fresh authorization.
         return _admit(store, admit_actor, key, spec, saved, args, None, warnings=warnings)
@@ -740,10 +781,12 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
             "on_busy": args.on_busy, "queue_timeout": effective_timeout, "caller": caller,
             "task_ref": getattr(args, "task_ref", None)}
     if a2a:
-        explicit_parent = str(getattr(args, "reply_to", "") or "").strip()
         if explicit_parent:
             spec["parent_run_id"] = explicit_parent
-        elif not getattr(args, "new_chain", False) and from_agent is not None:
+            spec["requested_reply_to"] = explicit_parent
+        elif new_chain:
+            spec["new_chain"] = True
+        elif from_agent is not None:
             parent = _find_reply_parent(store, from_agent, target["session_ref"])
             if parent is not None:
                 spec["parent_run_id"] = parent["run_id"]
@@ -764,7 +807,7 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
         initial["from_agent"] = from_agent
     if a2a:
         initial["a2a"] = True
-    return _admit(store, admit_actor, key, spec, initial, args, target, warnings=warnings)
+    return _admit(store, admit_actor, key, spec, initial, args, target, warnings=warnings, session=session)
 
 
 _PROTECTED_DIRS = ("", "Desktop", "Documents")
@@ -870,16 +913,19 @@ def cmd_send(args, registry) -> dict:
         if_version=target["version"], on_busy=args.on_busy, queue_timeout=args.queue_timeout,
         allow_concurrent=False, task_ref=None, dry_run=False, from_agent=sender or "none",
         no_reply_footer=bool(getattr(args, "no_reply_footer", False)),
+        reply_to=getattr(args, "reply_to", None), new_chain=bool(getattr(args, "new_chain", False)),
         report_back=want_report_back, compact=getattr(args, "compact", False))
     result = cmd_submit(submit, registry, session=session)
     data = result.get("data") or {}
     run = data.get("run") or {}
-    if run.get("run_id"):
-        data["delivery_note"] = (
-            f"The receiver's final answer will arrive in {sender} as a new message when its turn ends."
+    if run.get("run_id") and run.get("delivery") != "rejected":
+        reply_note = (
+            f"If the receiver completes, its final answer is queued back to {sender}; "
+            "the reply can also expire, so check report_back_delivery in run status."
             if sender is not None and want_report_back
             else "Observe the receiver's turn with run wait / run result."
         )
+        data["delivery_note"] = " ".join(filter(None, (data.get("delivery_note"), reply_note)))
     return result
 
 

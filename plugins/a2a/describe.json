@@ -10,7 +10,7 @@
         {"flags": ["--prompt-file"], "kwargs": {"help": "Read the message from a UTF-8 file, or - for piped stdin"}},
         {"flags": ["--from-agent"], "kwargs": {"help": "Sender runtime:id; omitted = auto-detect calling agent, none = unattributed"}},
         {"flags": ["--no-reply-footer"], "kwargs": {"action": "store_true", "help": "Omit the default reply instruction (sender header still sent)"}},
-        {"flags": ["--ask", "--report-back"], "kwargs": {"dest": "report_back", "action": "store_true", "help": "Deliver the receiver's final answer back into your session once its turn ends"}},
+        {"flags": ["--ask", "--report-back"], "kwargs": {"dest": "report_back", "action": "store_true", "help": "Queue the receiver's final answer back when its turn ends; the reply can expire"}},
         {"flags": ["--no-report-back"], "kwargs": {"action": "store_true", "help": "Keep report-back disabled (default)"}},
         {"flags": ["--on-busy"], "kwargs": {"choices": ["queue", "steer", "reject"], "default": "reject", "help": "Busy receiver policy: reject (default) or queue"}},
         {"flags": ["--queue-timeout"], "kwargs": {"type": "int", "default": 120, "help": "Seconds a queued message may wait (1-120; default 120)"}},
@@ -21,7 +21,7 @@
       ],
       "examples": [
         "corral send codex:019c1234 \"Please check the failing test in api.py\"",
-        "corral send claude:abc123 \"What is the current migration status?\" --ask"
+        "corral send claude:abc123 \"What is the current migration status?\" --on-busy queue --ask"
       ]
     },
     {

@@ -200,6 +200,16 @@ def _is_background_only(session: dict) -> bool:
     return bool(getattr(ev, "background_only", False)) if ev is not None else False
 
 
+def _target_busy(session: dict, *, check_pane: bool = False) -> bool:
+    """Use the same fresh foreground-busy evidence at admission and dispatch."""
+    live_session = _refresh_live_session(session, check_pane=check_pane)
+    return (
+        bool(live_session.get("live"))
+        and _phase(live_session) == "working"
+        and not _is_background_only(live_session)
+    )
+
+
 _COMPOSER_CHROME = set("›❯┃│─━╭╮╰╯┌┐└┘→>-|+ \t")
 
 
@@ -719,12 +729,7 @@ def corral_hooks(store: RunStore, run_id: str, hub) -> tuple[SupervisorHooks, di
 
     def target_busy(session: dict) -> bool:
         _maybe_sweep_target()
-        live_session = _refresh_live_session(session, check_pane=bool(state["initial_pane_alive"]))
-        return (
-            bool(live_session.get("live"))
-            and _phase(live_session) == "working"
-            and not _is_background_only(live_session)
-        )
+        return _target_busy(session, check_pane=bool(state["initial_pane_alive"]))
 
     # waiting_input semantics (coordinator contract; verified against the
     # shared AgentSessionControl supervisor admit()/observation_changes()).
@@ -1277,8 +1282,7 @@ def report_back_text(record: dict) -> str:
 def report_back(store: RunStore, run_id: str, registry=None) -> dict | None:
     """Deliver a settled message run's outcome to its sending agent, once.
 
-    Agent-to-agent `send` asks for this by default (as Claude Code's agent
-    teams notify the lead with a teammate's final answer). The notice is an
+    Agent-to-agent `send --ask` opts into this callback. The notice is an
     ordinary attributed send from the receiver with no footer and no report
     back of its own, so it can never start a loop. Only a completed answer and
     a failed run reach the sender; interrupted, unknown and answer-less turns

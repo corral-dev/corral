@@ -664,6 +664,34 @@ class SupervisorReviewTests(unittest.TestCase):
             pass
         return rc
 
+    def test_busy_after_admission_is_rejected_by_dispatch_without_input(self):
+        path = self._history()
+        _write_fixture_rows(path, [])
+        session = self._session(path)
+        hub = _FakeHub(session)
+        spec = {
+            "mode": "submit", "runtime": "claude", "session_ref": "claude:fix-1",
+            "cwd": self.project, "history_path": path, "prompt": "do not send",
+            "on_busy": "reject", "queue_timeout": 120, "caller": {"actor": "t"},
+        }
+        initial = {
+            "mode": "submit", "runtime": "claude", "session_ref": "claude:fix-1",
+            "cwd": self.project, "history_path": path, "delivery": "accepted", "execution": "queued",
+            "target_control": "hosted",
+        }
+        run, _ = self.store.create("t", "busy-after-admission", spec, initial)
+        evidence = SimpleNamespace(phase="working", background_only=False)
+        with (
+            mock.patch("corral.control.resolve_target", return_value=dict(session)),
+            mock.patch("corral.attention_signals.inspect_session", return_value=evidence),
+            mock.patch("corral.embed.pane_liveness", return_value="alive"),
+        ):
+            self.assertEqual(self._run_shared(run["run_id"], hub), 0)
+        record = self.store.get(run["run_id"])
+        self.assertEqual(record["delivery"], "rejected")
+        self.assertEqual(record["error"]["code"], "target_busy")
+        self.assertEqual(hub.sent, [])
+
     def test_submit_settles_completed_through_shared_runner(self):
         from corral import control as control_mod
 

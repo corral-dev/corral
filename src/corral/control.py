@@ -388,10 +388,13 @@ def agent_footer(sender: str | None, *, report_back: bool = False) -> str:
         return ""
     if report_back:
         return (
-            f"[Corral] Your final answer auto-replies to {sender}; "
-            "finish your turn without sending another reply."
+            f"[Corral] Your final answer auto-replies to {sender}; address that peer only, "
+            "omit user-facing questions and private content, and do not send a separate reply."
         )
-    return f'[Corral] Reply only if needed: corral send {sender} "<your reply>"'
+    return (
+        f'[Corral] Reply only if needed: corral send {sender} "<your reply>" --on-busy queue; '
+        "then use corral run wait <run_id> --until delivered --timeout 125 and check delivery."
+    )
 
 
 def build_agent_text(prompt: str, *, from_agent: str | None, no_footer: bool = False,

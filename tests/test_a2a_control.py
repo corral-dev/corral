@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import tempfile
 import time
@@ -10,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from corral import agent_api, control_cli, control_store, control_worker
+from corral import agent_api, control, control_cli, control_store, control_worker
 from corral.control_store import ControlError, RunStore
 
 
@@ -118,6 +121,262 @@ class A2AControlTests(unittest.TestCase):
         ])
         self.assertEqual(submit_args.on_busy, "queue")
         self.assertEqual(submit_args.queue_timeout, 3600)
+
+    def test_send_rejects_native_foreground_busy_before_creating_run(self):
+        session = {
+            "source": "claude", "id": "target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"), "live": True, "keepalive_name": "fixture-pane",
+        }
+        args = SimpleNamespace(
+            target="claude:target", message="please stop", prompt_file=None, from_agent="pi:sender",
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="reject",
+            queue_timeout=120, idempotency_key="native-busy", compact=False,
+        )
+        evidence = SimpleNamespace(phase="working", background_only=False)
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_worker, "_evidence_for", return_value=evidence),
+            mock.patch("corral.embed.pane_liveness", return_value="alive"),
+            mock.patch.object(control_cli, "_spawn_supervisor") as spawn,
+        ):
+            with self.assertRaises(ControlError) as caught:
+                control_cli.cmd_send(args, None)
+        self.assertEqual(caught.exception.code, "target_busy")
+        self.assertIn("--on-busy queue", caught.exception.hint)
+        self.assertIsNone(self.store.find("native-busy"))
+        spawn.assert_not_called()
+
+    def test_send_cli_returns_actionable_busy_error_envelope(self):
+        session = {
+            "source": "claude", "id": "target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"), "live": True, "keepalive_name": "fixture-pane",
+        }
+        output = io.StringIO()
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_worker, "_evidence_for", return_value=SimpleNamespace(phase="working")),
+            mock.patch("corral.embed.pane_liveness", return_value="alive"),
+            mock.patch.object(control_cli, "_spawn_supervisor") as spawn,
+            contextlib.redirect_stdout(output),
+        ):
+            code = agent_api.dispatch(["send", "claude:target", "status", "--from-agent", "pi:sender"])
+        payload = json.loads(output.getvalue())
+        self.assertEqual(code, 5)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "target_busy")
+        self.assertIn("--on-busy queue", payload["error"]["hint"])
+        spawn.assert_not_called()
+
+    def test_queue_idle_and_background_only_are_not_synchronously_rejected(self):
+        session = {
+            "source": "antigravity", "id": "target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"), "live": True, "keepalive_name": "fixture-pane",
+        }
+        for index, (policy, phase, background_only) in enumerate((
+            ("queue", "working", False), ("reject", "idle", False), ("reject", "working", True),
+        )):
+            with self.subTest(policy=policy, phase=phase, background_only=background_only):
+                args = SimpleNamespace(
+                    target="antigravity:target", message=f"message {index}", prompt_file=None,
+                    from_agent="pi:sender", no_reply_footer=False, ask=False, no_report_back=False,
+                    on_busy=policy, queue_timeout=120, idempotency_key=f"allowed-{index}", compact=False,
+                )
+                evidence = SimpleNamespace(phase=phase, background_only=background_only)
+                with (
+                    mock.patch.object(control_cli, "resolve_target", return_value=session),
+                    mock.patch.object(control_worker, "_evidence_for", return_value=evidence),
+                    mock.patch("corral.embed.pane_liveness", return_value="alive"),
+                    mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+                ):
+                    data = control_cli.cmd_send(args, None)["data"]
+                self.assertEqual(data["run"]["delivery"], "accepted")
+                self.assertIn("--until delivered", data["delivery_note"])
+                self.assertIn("--timeout 125", data["delivery_note"])
+
+    def test_native_pi_working_history_blocks_the_real_send_admission_path(self):
+        from corral import pi_identity
+
+        history = Path(self.tmp.name) / "pi.jsonl"
+        history.write_text(json.dumps({
+            "type": "message", "message": {"role": "assistant", "stopReason": "toolUse", "content": []},
+        }) + "\n", encoding="utf-8")
+        session = {
+            "source": "pi", "id": "fixture-busy", "cwd": self.tmp.name,
+            "path": str(history), "live": True, "keepalive_name": "fixture-pane",
+        }
+        args = SimpleNamespace(
+            target="pi:fixture-busy", message="status", prompt_file=None, from_agent="claude:sender",
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="reject",
+            queue_timeout=120, idempotency_key="pi-native-busy", compact=False,
+        )
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(pi_identity, "live_agent_phases", return_value={}),
+            mock.patch("corral.embed.pane_liveness", return_value="alive"),
+            mock.patch.object(control_cli, "_spawn_supervisor") as spawn,
+        ):
+            with self.assertRaises(ControlError) as caught:
+                control_cli.cmd_send(args, None)
+        self.assertEqual(caught.exception.code, "target_busy")
+        self.assertIsNone(self.store.find("pi-native-busy"))
+        spawn.assert_not_called()
+
+    def test_same_key_retry_returns_original_when_target_becomes_busy(self):
+        session = {
+            "source": "claude", "id": "target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"), "live": True, "keepalive_name": "fixture-pane",
+        }
+        args = SimpleNamespace(
+            target="claude:target", message="status", prompt_file=None, from_agent="pi:sender",
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="reject",
+            queue_timeout=120, idempotency_key="same-send", compact=False,
+        )
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_worker, "_evidence_for", return_value=SimpleNamespace(phase="idle")) as probe,
+            mock.patch("corral.embed.pane_liveness", return_value="alive"),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+            mock.patch.object(control_cli, "_supervisor_alive", return_value=True),
+        ):
+            first = control_cli.cmd_send(args, None)["data"]
+            probe.return_value = SimpleNamespace(phase="working", background_only=False)
+            retry = control_cli.cmd_send(args, None)["data"]
+        self.assertEqual(first["run"]["run_id"], retry["run"]["run_id"])
+        self.assertEqual(retry["status"], "existing")
+
+    def test_same_key_retry_of_rejected_send_reports_rejection(self):
+        session = {
+            "source": "claude", "id": "target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"),
+        }
+        args = SimpleNamespace(
+            target="claude:target", message="status", prompt_file=None, from_agent="pi:sender",
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="queue",
+            queue_timeout=120, idempotency_key="rejected-send", compact=False,
+        )
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            first = control_cli.cmd_send(args, None)["data"]
+            self.store.update(first["run"]["run_id"], {
+                "delivery": "rejected", "execution": "failed", "error": {"code": "queue_expired"},
+            })
+            retry = control_cli.cmd_send(args, None)["data"]
+        self.assertEqual(retry["run"]["delivery"], "rejected")
+        self.assertIn("rejected", retry["delivery_note"])
+        self.assertNotIn("Observe the receiver's turn", retry["delivery_note"])
+
+    def test_send_honors_explicit_reply_parent_instead_of_newest_inferred_parent(self):
+        session = {
+            "source": "pi", "id": "reply-target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"),
+        }
+        target = control.target_payload(session)["session_ref"]
+        sender = "claude:sender"
+        older = self._run("older-parent", sender=target, target=sender, delivered=True)
+        newer = self._run("newer-parent", sender=target, target=sender, delivered=True)
+        self.assertEqual(control_cli._find_reply_parent(self.store, sender, target)["run_id"], newer["run_id"])
+        args = SimpleNamespace(
+            target=target, message="reply to the older message", prompt_file=None, from_agent=sender,
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="queue", queue_timeout=120,
+            idempotency_key="explicit-reply", compact=False, reply_to=older["run_id"], new_chain=False,
+        )
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            run = control_cli.cmd_send(args, None)["data"]["run"]
+        self.assertEqual(run["parent_run_id"], older["run_id"])
+        self.assertEqual(run["hop"], 2)
+        self.assertTrue(self.store.get(older["run_id"])["reply_consumed"])
+        self.assertFalse(self.store.get(newer["run_id"]).get("reply_consumed", False))
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            retry = control_cli.cmd_send(args, None)["data"]["run"]
+            self.assertEqual(retry["run_id"], run["run_id"])
+            args.reply_to = newer["run_id"]
+            with self.assertRaises(ControlError) as caught:
+                control_cli.cmd_send(args, None)
+        self.assertEqual(caught.exception.code, "idempotency_conflict")
+
+    def test_send_new_chain_bypasses_parent_inference(self):
+        session = {
+            "source": "pi", "id": "reply-target", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"),
+        }
+        target = control.target_payload(session)["session_ref"]
+        sender = "claude:sender"
+        parent = self._run("previous-parent", sender=target, target=sender, delivered=True)
+        args = SimpleNamespace(
+            target=target, message="independent brief", prompt_file=None, from_agent=sender,
+            no_reply_footer=False, ask=False, no_report_back=False, on_busy="queue", queue_timeout=120,
+            idempotency_key="new-chain", compact=False, reply_to=None, new_chain=True,
+        )
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            run = control_cli.cmd_send(args, None)["data"]["run"]
+        self.assertIsNone(run["parent_run_id"])
+        self.assertEqual(run["hop"], 1)
+        self.assertFalse(self.store.get(parent["run_id"]).get("reply_consumed", False))
+        with (
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            retry = control_cli.cmd_send(args, None)["data"]["run"]
+            self.assertEqual(retry["run_id"], run["run_id"])
+            args.new_chain = False
+            with self.assertRaises(ControlError) as caught:
+                control_cli.cmd_send(args, None)
+        self.assertEqual(caught.exception.code, "idempotency_conflict")
+
+    def test_failed_delivered_turn_can_send_automatic_failure_report(self):
+        session = {
+            "source": "pi", "id": "report-recipient", "cwd": self.tmp.name,
+            "path": str(Path(self.tmp.name) / "h.jsonl"),
+        }
+        sender = control.target_payload(session)["session_ref"]
+        parent = self._run("failed-parent", sender=sender, target="claude:4m7b4qn0", report_back=True)
+        self.store.update(parent["run_id"], {
+            "delivery": "native_recorded", "execution": "failed",
+            "error": {"code": "fixture_failure", "message": "fixture failed after delivery"},
+        })
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(control_cli, "resolve_target", return_value=session),
+            mock.patch.object(control_cli, "_spawn_supervisor", return_value=True),
+        ):
+            outcome = control_worker.report_back(self.store, parent["run_id"], registry=None)
+        self.assertEqual(outcome["state"], "sent")
+        reply = self.store.get(outcome["run_id"], private=True)
+        self.assertEqual(reply["parent_run_id"], parent["run_id"])
+        self.assertEqual(reply["hop"], 2)
+        self.assertIn("fixture failed after delivery", reply["spec"]["prompt"])
+
+    def test_parent_status_projects_queued_and_expired_report_back(self):
+        parent = self._run("parent-report", report_back=True)
+        child = self._run("reply-report", target="pi:storm", sender="claude:target")
+        self.store.update(parent["run_id"], {"report_back": {"state": "sent", "run_id": child["run_id"]}})
+        view = control_cli.public_run(self.store, self.store.get(parent["run_id"]), compact=True)
+        self.assertEqual(view["report_back_delivery"]["delivery"], "accepted")
+        self.store.update(child["run_id"], {
+            "execution": "failed", "delivery": "rejected",
+            "error": {"code": "queue_expired", "message": "target remained busy"},
+        })
+        view = control_cli.public_run(self.store, self.store.get(parent["run_id"]), compact=True)
+        self.assertEqual(view["report_back_delivery"]["delivery"], "rejected")
+        self.assertEqual(view["report_back_delivery"]["error"]["code"], "queue_expired")
+
+    def test_missing_report_back_record_is_explicitly_unknown(self):
+        parent = self._run("missing-report", report_back=True)
+        self.store.update(parent["run_id"], {"report_back": {"state": "sent", "run_id": "run_missing"}})
+        view = control_cli.public_run(self.store, self.store.get(parent["run_id"]), compact=True)
+        self.assertEqual(view["report_back_delivery"]["run_id"], "run_missing")
+        self.assertIsNone(view["report_back_delivery"]["delivery"])
 
     def test_queue_expiry_stays_on_the_run_without_waking_the_sender(self):
         run = self._run("expired", report_back=True)
