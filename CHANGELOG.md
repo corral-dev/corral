@@ -6,6 +6,18 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.12
+
+### English
+
+- Keep the newest prompt visible when the Your prompts outline opens or receives a new entry, while allowing older prompts to be reviewed.
+- Improve recovery of remote streams, agent-to-agent deliveries and replies, and resumed workflows; strengthen plugin lifecycle and RPC isolation.
+
+### 简体中文
+
+- 打开 Your prompts 或收到新提示词时显示最新一条，同时仍可向上查看历史提示词。
+- 改善远程数据流、助手间消息与回复、以及工作流恢复的可靠性；加强插件生命周期和远程调用隔离。
+
 ## 1.0.11
 
 ### English

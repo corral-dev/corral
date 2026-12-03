@@ -387,7 +387,9 @@ class RelayLaneWriterTests(_IsolatedTransportTest):
 
             await asyncio.gather(*(asyncio.to_thread(blast) for _ in range(threads)))
             expected = threads * messages
-            self.assertTrue(await _wait_for(lambda: len(sink.frames) == expected))
+            self.assertTrue(await _wait_for(
+                lambda: len(sink.frames) == expected and client._budget.pending_bytes == 0
+            ))
         self.assertEqual(sink.max_in_flight, 1)
         self.assertEqual([_counter(frame) for frame in sink.frames], list(range(expected)))
         self.assertEqual(client._budget.pending_bytes, 0)

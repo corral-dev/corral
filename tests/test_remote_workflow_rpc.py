@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -237,3 +238,128 @@ class RemotePluginRpcBridgeTests(unittest.TestCase):
     def test_unused_actionerror_import_guard(self) -> None:
         self.assertTrue(issubclass(ActionError, Exception))
         self.assertTrue(isinstance(json.dumps({"ok": True}), str))
+
+
+class PluginRpcBridgeEnvironmentTests(unittest.TestCase):
+    """The lazy bridge must use the documented plugin environment contract."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.plugin_dir = self.base / "installed" / "demo"
+        self.launcher = self.plugin_dir / "bin" / "corral-demo"
+        self.launcher.parent.mkdir(parents=True)
+        self.launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "for raw in sys.stdin:\n"
+            "    line = raw.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    req = json.loads(line)\n"
+            "    print(json.dumps({'id': req.get('id'), 'ok': True, 'data': {\n"
+            "        'plugin_dir': os.environ.get('CORRAL_PLUGIN_DIR'),\n"
+            "        'plugin_name': os.environ.get('CORRAL_PLUGIN_NAME'),\n"
+            "        'state_dir': os.environ.get('CORRAL_STATE_DIR'),\n"
+            "        'config_dir': os.environ.get('CORRAL_CONFIG_DIR'),\n"
+            "        'core_version': os.environ.get('CORRAL_CORE_VERSION'),\n"
+            "        'inherited': os.environ.get('CORRAL_PARENT_ONLY'),\n"
+            "        'dependency': os.environ.get('CORRAL_DEPENDENCY_SUBSWAP'),\n"
+            "        'dependency_error': os.environ.get('CORRAL_DEPENDENCY_SUBSWAP_ERROR'),\n"
+            "    }}), flush=True)\n",
+            encoding="utf-8",
+        )
+        self.launcher.chmod(0o755)
+        self.index = {
+            "schema_version": 1,
+            "remote_namespaces": {"demo.": "demo"},
+            "plugins": {
+                "demo": {
+                    "version": "0.1.0",
+                    "enabled": True,
+                    "plugin_dir": str(self.plugin_dir),
+                    "entrypoint": str(self.launcher),
+                    "rpc_args": ["--rpc-stdio"],
+                    "remote_namespaces": ["demo."],
+                }
+            },
+        }
+
+    def test_bridge_uses_plugin_env_contract_and_dependency_overrides(self) -> None:
+        from corral.remote.plugin_rpc import PluginRpcManager
+
+        xdg = self.base / "xdg"
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CONFIG_HOME": str(xdg),
+                    "XDG_CACHE_HOME": str(self.base / "cache"),
+                    "XDG_STATE_HOME": str(self.base / "state"),
+                    "CORRAL_PARENT_ONLY": "inherited",
+                    "CORRAL_DEPENDENCY_SUBSWAP_ERROR": "stale-error",
+                },
+                clear=False,
+            ),
+            mock.patch(
+                "corral.plugins.dependency_exec_env",
+                return_value={
+                    "CORRAL_DEPENDENCY_SUBSWAP": "/opt/fake/subswap",
+                    "CORRAL_DEPENDENCY_SUBSWAP_ERROR": None,
+                },
+            ) as dep_env,
+        ):
+            manager = PluginRpcManager(on_event=lambda *_: None, index_loader=lambda: self.index)
+            try:
+                data = manager.call("demo.echo", {"value": 1}, readonly=True)
+            finally:
+                manager.stop()
+
+        dep_env.assert_called_once()
+        self.assertEqual(data["plugin_dir"], str(self.plugin_dir))
+        self.assertEqual(data["plugin_name"], "demo")
+        self.assertEqual(data["state_dir"], str(xdg / "corral" / "state"))
+        self.assertEqual(data["config_dir"], str(xdg / "corral"))
+        self.assertTrue(data["core_version"])
+        self.assertEqual(data["inherited"], "inherited")
+        self.assertEqual(data["dependency"], "/opt/fake/subswap")
+        self.assertIsNone(data["dependency_error"])
+
+    def test_bridge_rejects_unsafe_entrypoint_before_spawning(self) -> None:
+        from corral.remote.plugin_rpc import PluginRpcManager
+
+        self.launcher.chmod(0o644)
+        manager = PluginRpcManager(on_event=lambda *_: None, index_loader=lambda: self.index)
+        try:
+            with self.assertRaises(ActionError) as ctx:
+                manager.call("demo.echo", {})
+            self.assertEqual(ctx.exception.code, protocol.E_UNAVAILABLE)
+            self.assertEqual(manager.active_plugin_names(), [])
+        finally:
+            manager.stop()
+
+    def test_bridge_rejects_entrypoint_outside_plugin_directory(self) -> None:
+        from corral.remote.plugin_rpc import PluginRpcManager
+
+        outside = self.base / "outside-rpc"
+        outside.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "for raw in sys.stdin:\n"
+            "    print(json.dumps({'id': json.loads(raw)['id'], 'ok': True, 'data': {}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        outside.chmod(0o755)
+        escaped_index = json.loads(json.dumps(self.index))
+        escaped_index["plugins"]["demo"]["entrypoint"] = str(outside)
+
+        manager = PluginRpcManager(on_event=lambda *_: None, index_loader=lambda: escaped_index)
+        try:
+            with self.assertRaises(ActionError) as ctx:
+                manager.call("demo.echo", {})
+            self.assertEqual(ctx.exception.code, protocol.E_UNAVAILABLE)
+            self.assertIn("plugin directory", str(ctx.exception))
+            self.assertEqual(manager.active_plugin_names(), [])
+        finally:
+            manager.stop()

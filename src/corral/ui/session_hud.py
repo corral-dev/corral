@@ -327,8 +327,8 @@ class SessionHud(Widget):
         # (owner requirement 2026-10-25). Both presentations have one: a static
         # preview scrolls to the end, a live capture leaves tmux scrollback.
         # 展开态正文的滚动位置（行）。`lines()` 每次按实际可见高度重算上限并夹紧，
-        # 所以窗口变小、内容变少都不会滚出界。默认钉在最底（最新提问）；用户上滚
-        # 后取消钉底，新内容到来不再强行跳回；滚回底部或重新展开后恢复钉底。
+        # 所以窗口变小、内容变少都不会滚出界。允许上滚看旧提问；出现新提问或
+        # 重新展开时回到最新，普通刷新不会打断阅读。
         self._scroll = 0
         self._max_scroll = 0
         self._stick_bottom = True
@@ -340,12 +340,20 @@ class SessionHud(Widget):
 
     def update_data(self, data: HudData | None, *, expanded: bool, compact: bool = False) -> None:
         """喂新数据；data 为空（没有提问）时整个小窗不出现。"""
-        changed = (
-            (data or HudData(0, ())) != self._data
-            or expanded != self._expanded
-            or compact != self._compact
+        next_data = data or HudData(0, ())
+        previous = self._data.entries
+        current = next_data.entries
+        # Comparing the prefix also detects consecutive identical prompts. A
+        # history backfill that only prepends rows leaves the latest unchanged.
+        latest_changed = bool(current) and (
+            not previous
+            or current[-1] != previous[-1]
+            or (len(current) > len(previous) and current[:len(previous)] == previous)
         )
+        changed = next_data != self._data or expanded != self._expanded or compact != self._compact
         self._compact = compact
+        if latest_changed:
+            self._stick_bottom = True
         if changed:
             self._pressed_entry = None
             self._pressed_latest = False
@@ -353,7 +361,7 @@ class SessionHud(Widget):
             # 每次重新展开都钉在最新；沿用上次的上滚位置会让人以为最新提问丢了。
             self._stick_bottom = True
             self._scroll = 0
-        self._data = data or HudData(0, ())
+        self._data = next_data
         self._expanded = expanded
         self.set_class(bool(self._data), "-visible")
         self.set_class(bool(self._data) and expanded, "-expanded")

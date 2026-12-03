@@ -84,6 +84,12 @@ _CONVERSATION_INTERVAL = 1.0  # 实时会话的富消息轮询周期（空闲）
 _CONVERSATION_ACTIVE_INTERVAL = 0.25  # 正在处理或等回复时收紧，不改画面周期
 _HOST_WIDTH = 120            # 新建托管会话的默认窗口宽度（按桌面常见宽度，手机横向平移）
 _HOST_HEIGHT = 40
+# A switch that needs extra launch argv must not report success when a live
+# pane would be reused instead: that pane keeps the old model/effort selection.
+_SWITCH_NOT_APPLIED = (
+    "A live assistant pane already exists for this session, so the model or "
+    "effort switch was not applied. Close or stop that pane, then retry."
+)
 MESSAGE_PAGE_LIMIT = 80
 MESSAGE_PAGE_LIMIT_MAX = 120
 MESSAGE_PAGE_BYTES = 256 * 1024
@@ -2520,6 +2526,7 @@ class SessionHub:
                         canonical,
                         osc_report=osc_report,
                         extra_argv=extra_argv,
+                        require_extra_argv=True,
                     )
 
         record_switch_override(session, model=target_model, effort=target_effort)
@@ -4683,12 +4690,22 @@ class SessionHub:
         *,
         osc_report: bytes | None = None,
         extra_argv: tuple[str, ...] = (),
+        require_extra_argv: bool = False,
     ) -> dict:
+        """Resume natively, reporting honestly when `extra_argv` went unused.
+
+        `require_extra_argv` is for model/effort switching: adopting an already
+        live pane would silently keep the old selection, so that path fails
+        with a retryable error instead of claiming the switch was applied. A
+        live pane is never killed just to make the switch succeed.
+        """
         session = self.require_session(canonical)
         name = str(session.get("keepalive_name") or "")
         if name:
             state = embed.pane_liveness(name)
             if state == "alive":
+                if require_extra_argv:
+                    raise ActionError("unavailable", _SWITCH_NOT_APPLIED)
                 return self.session_payload(session, self._layout())
             if state != "dead":
                 # A timeout is not evidence of death. Do not report success or
@@ -4712,6 +4729,8 @@ class SessionHub:
             plan = LaunchPlan(apply_switch_argv(runtime.id, plan.argv, extra_argv), plan.cwd)
         adopted = self._adopt_foreign_host(session)
         if adopted:
+            if require_extra_argv:
+                raise ActionError("unavailable", _SWITCH_NOT_APPLIED)
             # Another process (TUI, phone service or a delegation supervisor)
             # already resumed it: reuse that pane, never start a second one.
             self.store.mark_hosted(canonical, adopted)
@@ -4720,6 +4739,19 @@ class SessionHub:
         # Reuse the session id as tmux ident so _restarts_known_session and
         # name-based liveness match the pane without flashing a New placeholder.
         ident = str(session.get("id") or "").strip() or keepalive.new_session_ident()
+        if require_extra_argv and str(session.get("id") or "").strip():
+            # host_session reuses an existing same-named pane; that pane would
+            # run the old argv, so refuse instead of reporting a false success.
+            expected = keepalive.session_name(runtime.id, ident)
+            if expected != name:
+                state = embed.pane_liveness(expected)
+                if state == "alive":
+                    raise ActionError("unavailable", _SWITCH_NOT_APPLIED)
+                if state != "dead":
+                    raise ActionError(
+                        "unavailable",
+                        t("remote.err.resume_failed", error=self._inject_cause_text("tmux_busy")),
+                    )
         width, height = embed.normalize_host_size(_HOST_WIDTH, _HOST_HEIGHT)
         effective_osc = osc_report or self._default_osc_report
         osc_kwargs = {"osc_report": effective_osc} if effective_osc else {}
@@ -4792,6 +4824,15 @@ class SessionHub:
         name = str(current.get("keepalive_name") or "")
         if not name:
             osc_kwargs = {"osc_report": osc_report} if osc_report is not None else {}
+            if extra_argv:
+                # The pane binding vanished before the restart. Resume with the
+                # switch argv instead of dropping it through plain resume, and
+                # report honestly if a live pane now blocks that apply. Keep the
+                # same cross-process resume lock as the ordinary resume path.
+                with _resume_process_lock(canonical):
+                    return self._resume_locked(
+                        canonical, extra_argv=extra_argv, require_extra_argv=True, **osc_kwargs,
+                    )
             return self.resume_session(canonical, **osc_kwargs)
         try:
             plan = self.registry.build_launch_plan(
@@ -4814,6 +4855,22 @@ class SessionHub:
             old_size = embed.pane_size(name)
         except Exception:
             old_size = None
+        # 同会话恢复：沿用原会话 id 做 ident（与桌面 `_restart_and_focus` 一致，
+        # 落盘历史不变，不插占位卡）。A switch that needs extra argv must not
+        # reuse a live pane under that ident (host_session would), and refusing
+        # before the kill leaves the current process untouched.
+        ident = str(current.get("id") or "").strip() or name.rsplit("-", 1)[-1]
+        if extra_argv and str(current.get("id") or "").strip():
+            expected = keepalive.session_name(runtime_id, ident)
+            if expected != name:
+                state = embed.pane_liveness(expected)
+                if state == "alive":
+                    raise ActionError("unavailable", _SWITCH_NOT_APPLIED)
+                if state != "dead":
+                    raise ActionError(
+                        "unavailable",
+                        t("remote.err.restart_failed", error=self._inject_cause_text("tmux_busy")),
+                    )
         keepalive.kill(name)
         try:
             embed.close_channel(name)
@@ -4840,9 +4897,6 @@ class SessionHub:
             raise ActionError(
                 "unavailable", t("remote.err.restart_still_running")
             )
-        # 同会话恢复：沿用原会话 id 做 ident（与桌面 `_restart_and_focus` 一致，
-        # 落盘历史不变，不插占位卡）。
-        ident = str(current.get("id") or "").strip() or name.rsplit("-", 1)[-1]
         if old_size is not None:
             width, height = embed.normalize_host_size(old_size[0], old_size[1])
         else:

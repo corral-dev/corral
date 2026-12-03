@@ -23,9 +23,9 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from corral_workflow.errors import EXIT_ERROR, EXIT_TIMEOUT, EXIT_USAGE, WorkflowError
+from corral_workflow.errors import EXIT_CONFLICT, EXIT_ERROR, EXIT_TIMEOUT, EXIT_USAGE, WorkflowError
 from corral_workflow.routing import (
     FAILURE_CALLER,
     FAILURE_UNCERTAIN,
@@ -430,6 +430,43 @@ def _step_input_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def _auto_gate_index(step_key: str) -> int | None:
+    """Return the occurrence index of ``approval:auto:<n>`` / ``sleep:auto:<n>`` keys."""
+    prefix, sep, suffix = step_key.rpartition(":auto:")
+    if not sep or prefix not in {"approval", "sleep"} or not suffix.isdigit():
+        return None
+    return int(suffix)
+
+
+def _gate_detail_digest(kind: str, detail: str) -> str:
+    """Stable digest of a gate's complete identifying text (the text itself is never stored beyond 200 chars)."""
+    return hashlib.sha256(f"corral-gate:{kind}:{detail}".encode()).hexdigest()
+
+
+def _explicit_gate_keys(source: str) -> set[str]:
+    """Collect literal ``step_key`` values passed to gate primitives in the script.
+
+    A key written literally in the source is provably bound by that explicit call,
+    so a pre-change node carrying the same key can never be adopted by an implicit
+    occurrence, even when the old engine recorded no key origin.
+    """
+    keys: set[str] = set()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return keys
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id not in {"wait_for_approval", "sleep_until"}:
+            continue
+        for keyword in node.keywords:
+            value = keyword.value
+            if keyword.arg == "step_key" and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                keys.add(value.value)
+    return keys
+
+
 async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
     """Terminate an async subprocess and its entire process group cleanly."""
     if proc.returncode is not None:
@@ -713,7 +750,18 @@ class WorkflowRunContext:
     override_targets: dict[str, str] = field(default_factory=dict)
     current_phase_id: str | None = None
     last_top_node_id: str | None = None
-    step_counter: int = 0
+    node_seq: int = 0
+    step_budget_used: int = 0
+    structural_nodes: list[dict[str, Any]] = field(default_factory=list)
+    structural_reused: set[str] = field(default_factory=set)
+    gate_identity: dict[str, Any] = field(default_factory=dict)
+    legacy_timer_resume_at: float | None = None
+    legacy_gate_adopted: set[str] = field(default_factory=set)
+    explicit_gate_ids: set[str] = field(default_factory=set)
+    explicit_gate_keys: set[str] = field(default_factory=set)
+    migrated_gate_keys: set[str] = field(default_factory=set)
+    pending_gates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pending_gate_keys: dict[str, str] = field(default_factory=dict)
     cancelled: bool = False
     pause_requested: bool = False
     pause_reason: str | None = None
@@ -755,6 +803,80 @@ class WorkflowEngine:
             self._ctx.cancelled = True
             raise asyncio.CancelledError("Workflow cancelled")
 
+    def _require_ctx(self) -> WorkflowRunContext:
+        """Return the active run context or fail with a durable error.
+
+        A bare ``assert`` is stripped under ``python -O``, which would turn a state
+        error into an ``AttributeError`` or silent misbehavior at the replay and
+        approval boundaries.
+        """
+        if self._ctx is None:
+            raise WorkflowError(
+                "workflow_state_unavailable",
+                "Workflow primitives were invoked without an active run context.",
+                EXIT_ERROR,
+                hint="Run the script through WorkflowEngine.run_script so the run context exists.",
+            )
+        return self._ctx
+
+    def _claimed_pending_gate(self, kind: str, key: str) -> dict[str, Any] | None:
+        """Return the verified pending gate this invocation is allowed to resolve."""
+        ctx = self._require_ctx()
+        node_id = ctx.pending_gate_keys.get(key)
+        if node_id is None:
+            return None
+        gate = ctx.pending_gates.get(node_id)
+        if gate is None or gate.get("kind") != kind:
+            return None
+        return gate
+
+    def _forget_pending_gate(self, node_id: str) -> None:
+        ctx = self._require_ctx()
+        gate = ctx.pending_gates.pop(node_id, None)
+        if gate is not None and gate.get("step_key"):
+            ctx.pending_gate_keys.pop(str(gate["step_key"]), None)
+
+    def _pending_gate_list(self) -> list[dict[str, Any]]:
+        return list(self._require_ctx().pending_gates.values())
+
+    def _raise_pending_gate_unreached(self, *, action: str) -> None:
+        """Refuse work that a verified pending gate never authorized."""
+        ctx = self._require_ctx()
+        pending = self._pending_gate_list()
+        details = ", ".join(
+            f"{gate['node_id']} ({gate.get('step_key')}, {gate.get('kind')})" for gate in pending
+        )
+        raise WorkflowError(
+            "pending_gate_unreached",
+            (
+                f"Workflow '{ctx.wf_id}' has verified pending gate {details} that this resume never "
+                f"reached, so {action} is refused."
+            ),
+            EXIT_CONFLICT,
+            hint=(
+                "The pending gate was not approved by this replay. Resume the saved script snapshot "
+                "with --use-saved-script, or restore the condition that reaches the gate; the gate "
+                "keeps waiting and nothing downstream runs."
+            ),
+            next_commands=[
+                f"{self._corral_bin} workflow resume {ctx.wf_id} --use-saved-script",
+                f"{self._corral_bin} workflow graph {ctx.wf_id}",
+            ],
+            context={
+                "wf_id": ctx.wf_id,
+                "blocked_action": action,
+                "pending_gates": [
+                    {"node_id": gate["node_id"], "kind": gate.get("kind"), "step_key": gate.get("step_key")}
+                    for gate in pending
+                ],
+            },
+        )
+
+    def _assert_pending_gates_clear(self, *, action: str) -> None:
+        """Allow new work only after every verified pending gate has been reached."""
+        if self._require_ctx().pending_gates:
+            self._raise_pending_gate_unreached(action=action)
+
     def _track_session(self, session: AgentSessionRef) -> None:
         if session not in self._active_sessions:
             self._active_sessions.append(session)
@@ -775,7 +897,13 @@ class WorkflowEngine:
         step_key: str | None,
         input_hash: str,
     ) -> dict[str, Any] | None:
-        """Return a completed checkpoint only when inputs match and no upstream step was invalidated."""
+        """Return a completed checkpoint only when inputs match and no upstream step was invalidated.
+
+        Replay hits never allocate a node id or charge the execution budget. Steps
+        that do run allocate through ``_allocate_node_id``, which seeds ids above
+        every persisted id and charges one unit per execution, including when a
+        keyed step reuses its persisted node.
+        """
         assert self._ctx is not None
         if not step_key:
             return None
@@ -786,20 +914,372 @@ class WorkflowEngine:
             return ckpt
         # Input changed (or an upstream step was already invalidated): cascade-clear from here.
         self._ctx.checkpoint_invalidated = True
-        self.store.clear_checkpoints_from(wf_id, step_key, actor=self._actor, ignore_missing=True)
+        self.store.clear_checkpoints_from(
+            wf_id,
+            step_key,
+            actor=self._actor,
+            ignore_missing=True,
+            protected_node_ids=set(self._ctx.pending_gates),
+        )
         return None
 
-    def _next_node_id(self, prefix: str) -> str:
-        assert self._ctx is not None
-        self._ctx.step_counter += 1
-        if self._ctx.step_counter > self._ctx.max_total_steps:
+    def _charge_step_budget(self) -> None:
+        ctx = self._require_ctx()
+        ctx.step_budget_used += 1
+        if ctx.step_budget_used > ctx.max_total_steps:
             raise WorkflowError(
                 "step_budget_exceeded",
-                f"Workflow exceeded max_total_steps ({self._ctx.max_total_steps}).",
+                f"Workflow exceeded max_total_steps ({ctx.max_total_steps}).",
                 EXIT_ERROR,
                 hint="Increase max_total_steps or inspect the script for runaway loops.",
             )
-        return f"{prefix}-{self._ctx.step_counter:04d}"
+
+    def _next_node_id(self, prefix: str) -> str:
+        ctx = self._require_ctx()
+        ctx.node_seq += 1
+        return f"{prefix}-{ctx.node_seq:04d}"
+
+    def _replay_structural_node(self, node_type: str, role: str) -> str | None:
+        """Reuse a persisted phase/group node so replay does not duplicate the DAG skeleton."""
+        ctx = self._require_ctx()
+        candidates = [n for n in ctx.structural_nodes if n["node_id"] not in ctx.structural_reused]
+        exact = next(
+            (n for n in candidates if n["node_type"] == node_type and n["role"] == role),
+            None,
+        )
+        match = exact or next((n for n in candidates if n["node_type"] == node_type), None)
+        if match is None:
+            return None
+        ctx.structural_reused.add(match["node_id"])
+        return match["node_id"]
+
+    def _allocate_node_id(
+        self,
+        prefix: str,
+        *,
+        step_key: str | None = None,
+        structural_node_type: str | None = None,
+        structural_role: str = "",
+        execute: bool = False,
+    ) -> str:
+        """Resolve a replay-safe node id for one step.
+
+        ``execute`` marks a step that is about to run (or re-run) work: reusing an
+        existing keyed node still charges the execution budget so a repeat loop on
+        one key cannot run unbounded. Checkpoint-only replay returns earlier and is
+        never charged, and ``phase()``/``parallel()`` structural reuse is free.
+        """
+        ctx = self._require_ctx()
+        if step_key:
+            existing = self.store.find_step_node_id(ctx.wf_id, step_key)
+            if existing:
+                if execute:
+                    self._charge_step_budget()
+                return existing
+        if structural_node_type:
+            reused = self._replay_structural_node(structural_node_type, structural_role)
+            if reused:
+                return reused
+        self._charge_step_budget()
+        return self._next_node_id(prefix)
+
+    def _gate_identity(self, kind: str, node: dict[str, Any], *, role: str, detail: str) -> str:
+        """Classify a recorded gate as ``match``, ``different`` or ``unprovable``.
+
+        A gate created by this engine records the digest of its complete identifying
+        text. A pre-change gate has no digest, so only an exact whole-text match is
+        provable: when the record keeps a 200-character note that equals the prefix
+        of a longer current text, the tail is unknown and no approval may rest on
+        the prefix. Timers compare their role only; their deadline is resolved from
+        the recorded schedule separately.
+        """
+        if node.get("role") != role:
+            return "different"
+        if kind == "timer":
+            return "match"
+        note = node.get("progress_note") or ""
+        digest = node.get("gate_detail_hash")
+        if digest:
+            return "match" if digest == _gate_detail_digest(kind, detail) else "different"
+        if note == detail:
+            return "match"
+        if detail[:200] == note:
+            return "unprovable"
+        return "different"
+
+    def _require_recorded_gate(self, kind: str, node: dict[str, Any], *, role: str, detail: str, key: str) -> None:
+        """Fail closed unless the recorded gate provably denotes this invocation."""
+        verdict = self._gate_identity(kind, node, role=role, detail=detail)
+        if verdict == "match":
+            return
+        kind_label = "approval gate" if kind == "approval" else "timer"
+        record = {
+            "node_id": node["node_id"],
+            "step_key": node.get("step_key"),
+            "status": node.get("status"),
+            "gate_detail_hash": node.get("gate_detail_hash"),
+        }
+        if verdict == "unprovable":
+            self._raise_gate_conflict(
+                kind=kind,
+                message=(
+                    f"Workflow '{self._require_ctx().wf_id}' reached {kind_label} {node['node_id']} "
+                    f"({node.get('step_key')}) but its record keeps only the first 200 characters of the "
+                    f"{'prompt' if kind == 'approval' else 'reason'}, so the full text cannot be proven."
+                ),
+                context={
+                    "reason": "gate_prompt_unprovable",
+                    "pending_gate": record,
+                    "current_gate": {"role": role, "step_key": key},
+                },
+            )
+        self._raise_gate_conflict(
+            kind=kind,
+            message=(
+                f"Workflow '{self._require_ctx().wf_id}' reached {kind_label} {node['node_id']} "
+                f"({node.get('step_key')}) with a different "
+                f"{'prompt or role' if kind == 'approval' else 'reason'}, so that pending gate cannot "
+                "be applied safely."
+            ),
+            context={
+                "reason": "pending_gate_content_changed",
+                "pending_gate": record,
+                "current_gate": {"role": role, "step_key": key},
+            },
+        )
+
+    def _claim_explicit_gate(self, kind: str, key: str) -> None:
+        """Reserve the persisted node behind an explicit ``step_key`` for this replay.
+
+        Pre-change engines recorded no key origin, so an explicit ``approval:<n>``
+        key is indistinguishable from an implicit pre-change gate. Reaching the
+        explicit invocation proves which node the key belongs to, so the node is
+        removed from the implicit adoption candidates before its decision is read.
+        An explicit key that an earlier adoption already migrated away in this
+        replay cannot be proven to denote the same logical gate and fails closed.
+        """
+        ctx = self._require_ctx()
+        node_id = self.store.find_step_node_id(ctx.wf_id, key)
+        if node_id is not None:
+            ctx.explicit_gate_ids.add(node_id)
+            return
+        if key in ctx.migrated_gate_keys:
+            self._raise_gate_conflict(
+                kind=kind,
+                message=(
+                    f"Workflow '{ctx.wf_id}' already adopted the recorded gate key '{key}' for another "
+                    "occurrence, so this explicit gate cannot be bound to it safely."
+                ),
+                context={"reason": "explicit_gate_key_already_migrated", "explicit_key": key},
+            )
+
+    def _raise_gate_conflict(self, *, kind: str, message: str, context: dict[str, Any]) -> NoReturn:
+        kind_label = "approval gate" if kind == "approval" else "timer"
+        ctx = self._require_ctx()
+        raise WorkflowError(
+            "gate_identity_ambiguous",
+            message,
+            EXIT_CONFLICT,
+            hint=(
+                f"The recorded {kind_label} cannot be matched to this script safely. "
+                "Resume the saved script snapshot with --use-saved-script, or give that gate an "
+                "explicit step_key equal to its recorded key so it binds the same node."
+            ),
+            next_commands=[
+                f"{self._corral_bin} workflow resume {ctx.wf_id} --use-saved-script",
+                f"{self._corral_bin} workflow graph {ctx.wf_id}",
+            ],
+            context={"wf_id": ctx.wf_id, "kind": kind, **context},
+        )
+
+    def _adopt_legacy_gate(
+        self,
+        kind: str,
+        *,
+        role: str,
+        detail: str,
+        deterministic_key: str,
+    ) -> dict[str, Any] | None:
+        """Bind a gate persisted before deterministic keys to this invocation.
+
+        Pre-change gates are adopted oldest-first: a replay reaches their original
+        occurrences in allocation order, so the first unbound gate with the same
+        content is the only provable match. Adoption is refused before anything is
+        written when the recorded history cannot prove that order: a newly created
+        gate of the same content may not precede an unbound pre-change gate, and a
+        paused pre-change gate that no invocation can bind fails closed instead of
+        letting a different gate consume its approval. Nodes that this replay has
+        already bound to an explicit key, or whose key the source names explicitly,
+        are never implicit candidates. A pre-change note that keeps only a truncated
+        prompt is not usable as identity and fails closed.
+        """
+        ctx = self._require_ctx()
+        identity = ctx.gate_identity
+        legacy = [
+            n
+            for n in (identity.get("legacy") or {}).get(kind, [])
+            if n["node_id"] not in ctx.legacy_gate_adopted
+            and n["node_id"] not in ctx.explicit_gate_ids
+            and str(n.get("step_key") or "") not in ctx.explicit_gate_keys
+        ]
+        if not legacy:
+            return None
+        if self.store.find_step_node_id(ctx.wf_id, deterministic_key):
+            # A deterministic node already owns this occurrence; a leftover pre-change
+            # gate is not this invocation's identity and must not block it.
+            return None
+        verdicts = [(n, self._gate_identity(kind, n, role=role, detail=detail)) for n in legacy]
+        unprovable = [n for n, verdict in verdicts if verdict == "unprovable"]
+        if unprovable:
+            details = ", ".join(f"{n['node_id']} ({n.get('step_key')})" for n in unprovable)
+            self._raise_gate_conflict(
+                kind=kind,
+                message=(
+                    f"Workflow '{ctx.wf_id}' has a pre-change "
+                    f"{'approval gate' if kind == 'approval' else 'timer'} ({details}) that keeps only "
+                    "the first 200 characters of its prompt, so the current prompt cannot be proven "
+                    "equal to the recorded one."
+                ),
+                context={
+                    "reason": "gate_prompt_unprovable",
+                    "unprovable_gates": [
+                        {"node_id": n["node_id"], "step_key": n.get("step_key")} for n in unprovable
+                    ],
+                    "current_gate": {"role": role, "step_key": deterministic_key},
+                },
+            )
+        matches = [n for n, verdict in verdicts if verdict == "match"]
+        if not matches:
+            stranded = [n for n in legacy if n.get("status") in ("paused", "waiting_input")]
+            if stranded:
+                details = ", ".join(f"{n['node_id']} ({n.get('step_key')})" for n in stranded)
+                self._raise_gate_conflict(
+                    kind=kind,
+                    message=(
+                        f"Workflow '{ctx.wf_id}' has a paused pre-change "
+                        f"{'approval gate' if kind == 'approval' else 'timer'} ({details}) "
+                        f"that does not match this script, so its approval or schedule cannot "
+                        f"be bound safely."
+                    ),
+                    context={
+                        "reason": "unmatched_paused_gate",
+                        "paused_gates": [
+                            {"node_id": n["node_id"], "step_key": n.get("step_key"), "role": n.get("role")}
+                            for n in stranded
+                        ],
+                        "current_gate": {"role": role, "detail": detail, "step_key": deterministic_key},
+                    },
+                )
+            return None
+        current_index = _auto_gate_index(deterministic_key)
+        if current_index is not None:
+            earlier = [
+                d
+                for d in (identity.get("deterministic") or {}).get(kind, [])
+                if d["index"] < current_index
+            ]
+            # A same-content gate created without a pre-change origin sits before an
+            # unbound pre-change gate, so the recorded order cannot be reconstructed.
+            fresh = [
+                d
+                for d in earlier
+                if d.get("origin") is None
+                and self._gate_identity(kind, d, role=role, detail=detail) == "match"
+            ]
+            if fresh:
+                details = ", ".join(f"{d['node_id']} ({d.get('step_key')})" for d in fresh)
+                self._raise_gate_conflict(
+                    kind=kind,
+                    message=(
+                        f"Workflow '{ctx.wf_id}' has a newly created gate of the same content "
+                        f"({details}) before the still-unbound pre-change gate "
+                        f"{matches[0]['node_id']} ({matches[0].get('step_key')}), so the recorded "
+                        f"order cannot be proven."
+                    ),
+                    context={
+                        "reason": "new_gate_before_unbound_preexisting_gate",
+                        "new_gates": [{"node_id": d["node_id"], "step_key": d.get("step_key")} for d in fresh],
+                        "unbound_gates": [
+                            {"node_id": n["node_id"], "step_key": n.get("step_key")} for n in matches
+                        ],
+                        "current_gate": {"role": role, "detail": detail, "step_key": deterministic_key},
+                    },
+                )
+        candidate = matches[0]
+        legacy_key = str(candidate.get("step_key") or "")
+        node = self.store.adopt_legacy_gate_key(
+            ctx.wf_id,
+            candidate["node_id"],
+            legacy_key=legacy_key,
+            step_key=deterministic_key,
+            actor=self._actor,
+        )
+        ctx.legacy_gate_adopted.add(candidate["node_id"])
+        ctx.migrated_gate_keys.add(legacy_key)
+        identity.setdefault("migration_origins", {})[candidate["node_id"]] = legacy_key
+        if candidate["node_id"] in ctx.pending_gates:
+            # The adoption keeps the node's pending status; rebind its key so the
+            # reach-time check resolves this same node under its new identity.
+            ctx.pending_gate_keys.pop(legacy_key, None)
+            ctx.pending_gate_keys[deterministic_key] = candidate["node_id"]
+        return node
+
+    def _gate_node(self, kind: str, key: str, gate: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Load the persisted node a verified pending gate or an exact key denotes."""
+        ctx = self._require_ctx()
+        node_id = gate["node_id"] if gate is not None else self.store.find_step_node_id(ctx.wf_id, key)
+        if node_id is None:
+            return None
+        try:
+            node = self.store.get_node(ctx.wf_id, str(node_id))
+        except WorkflowError as exc:
+            if exc.code != "not_found":
+                raise
+            return None
+        if str(node.get("kind")) != kind:
+            # A key shared with another gate kind cannot prove this invocation's
+            # identity; never reuse its checkpoint or decision.
+            raise WorkflowError(
+                "gate_kind_mismatch",
+                (
+                    f"Workflow '{ctx.wf_id}' maps gate key '{key}' to {node['node_id']}, "
+                    f"which is a {node['kind']} node, not a {kind} gate."
+                ),
+                EXIT_CONFLICT,
+                context={"wf_id": ctx.wf_id, "step_key": key, "node_id": node["node_id"], "kind": node["kind"]},
+            )
+        return node
+
+    def _recorded_timer_deadline(self, node: dict[str, Any]) -> float:
+        """Return the first persisted deadline of a pending timer, never a recomputed one.
+
+        A pre-change timer stored no deadline on its node; the paused run row's
+        ``resume_at`` is usable only when this node is the run's single pending
+        timer. Any other history cannot identify one authoritative schedule and
+        fails closed instead of firing early or late.
+        """
+        recorded = node.get("gate_deadline_at")
+        if recorded is not None:
+            return float(recorded)
+        ctx = self._require_ctx()
+        pending = self.store.list_pending_gate_ids(ctx.wf_id, "timer")
+        resume_at = ctx.legacy_timer_resume_at
+        if pending == [str(node["node_id"])] and resume_at is not None:
+            return float(resume_at)
+        self._raise_gate_conflict(
+            kind="timer",
+            message=(
+                f"Workflow '{ctx.wf_id}' cannot prove the recorded deadline of timer {node['node_id']} "
+                f"({node.get('step_key')}): {len(pending)} pending timer(s) and resume_at={resume_at!r} "
+                "do not identify one authoritative schedule."
+            ),
+            context={
+                "reason": "timer_deadline_unprovable",
+                "timer": {"node_id": node["node_id"], "step_key": node.get("step_key")},
+                "pending_timer_ids": pending,
+                "resume_at": resume_at,
+            },
+        )
 
     def _target_semaphore(self, target_id: str, limit: int | None) -> asyncio.Semaphore | None:
         if not limit or limit <= 0:
@@ -840,6 +1320,64 @@ class WorkflowEngine:
             )
         return "\n".join(parts)
 
+    def _require_source_for_pending_gates(
+        self,
+        claim: dict[str, Any],
+        *,
+        source: str,
+        script_sha: str,
+    ) -> None:
+        """Refuse a claim that would approve a pending gate under a different script.
+
+        Called inside the claim's write transaction, so the gates inspected here are
+        exactly the rows the claim may approve: no gate can be paused between this
+        check and the approval. The check only compares recorded values and never
+        writes, because the claim already holds the store's write lock. Every pending
+        approval or timer, whatever its key scheme, must belong to a source provably
+        identical to the saved snapshot; otherwise the approval would authorize a step
+        that no longer exists or one that was rewritten. A changed source cannot prove
+        gate identity even with ``--allow-script-change``, so an unprovable source fails
+        closed instead of guessing, and the claim writes nothing.
+        """
+        pending = claim["pending_gates"]
+        if not pending:
+            return
+        saved_source = claim["saved_script_source"]
+        saved_sha = claim["saved_sha256"]
+        if saved_source is not None:
+            matches = saved_source == source
+        else:
+            matches = saved_sha is not None and saved_sha == script_sha
+        if matches:
+            return
+        wf_id = str(claim["wf_id"])
+        details = ", ".join(f"{node['node_id']} ({node.get('step_key')})" for node in pending)
+        raise WorkflowError(
+            "pending_gate_script_changed",
+            (
+                f"Workflow '{wf_id}' has pending gate {details} and the resumed script differs "
+                "from its saved snapshot, so its approval or schedule cannot be applied safely."
+            ),
+            EXIT_CONFLICT,
+            hint=(
+                "Resume the saved script snapshot with --use-saved-script. The pending gate stays "
+                "waiting and no downstream step runs until the script is proven identical."
+            ),
+            next_commands=[
+                f"{self._corral_bin} workflow resume {wf_id} --use-saved-script",
+                f"{self._corral_bin} workflow graph {wf_id}",
+            ],
+            context={
+                "wf_id": wf_id,
+                "saved_sha256": saved_sha,
+                "current_sha256": script_sha,
+                "pending_gates": [
+                    {"node_id": node["node_id"], "step_key": node.get("step_key"), "kind": node["kind"]}
+                    for node in pending
+                ],
+            },
+        )
+
     async def run_script(
         self,
         source: str,
@@ -857,21 +1395,28 @@ class WorkflowEngine:
         initiator_session_ref: str | None = None,
         max_runtime_s: float | None = None,
         fresh_steps: bool = False,
+        clear_from_step: str | None = None,
     ) -> dict[str, Any]:
-        if self._auto_scan:
-            ensure_inventory_fresh(self.store)
-
         compiled = compile_workflow_script(source, filename=script_path or f"<workflow:{name}>")
         script_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
         run_id = wf_id or f"wf_{uuid.uuid4().hex[:12]}"
 
         resolved_cwd_input = cwd
         existing_deadline: float | None = None
+        existing_resume_at: float | None = None
+        gate_identity: dict[str, Any] = {}
         if resume:
             existing_run = self.store.get_workflow_run(run_id)
             if resolved_cwd_input is None and existing_run.get("cwd"):
                 resolved_cwd_input = existing_run["cwd"]
             existing_deadline = existing_run.get("deadline_at")
+            # The claim clears pause state, so a pre-change timer's only recorded
+            # schedule must be read before it is claimed.
+            existing_resume_at = existing_run.get("resume_at")
+            # Read gate state before the claim approves waiting approvals: adoption
+            # needs to know which gates were paused under the old key scheme. Source
+            # identity for those gates is checked inside the claim transaction.
+            gate_identity = self.store.load_gate_identity(run_id)
         work_cwd = Path(resolved_cwd_input or os.getcwd()).expanduser().resolve()
         owner_pid = os.getpid()
         deadline_at = (
@@ -885,10 +1430,14 @@ class WorkflowEngine:
                 run_id,
                 owner_pid,
                 clear_cancel=True,
-                approve_paused=True,
+                verify_pending_gates=True,
+                pending_gate_guard=lambda claim: self._require_source_for_pending_gates(
+                    claim, source=source, script_sha=script_sha
+                ),
                 deadline_at=deadline_at,
                 script_source=source if update_script_snapshot else None,
                 script_sha256=script_sha if update_script_snapshot else None,
+                clear_from_step=clear_from_step,
                 actor=self._actor,
             )
         else:
@@ -918,8 +1467,23 @@ class WorkflowEngine:
             run_epoch=int(run_rec.get("run_epoch") or 1),
             fresh_steps=bool(fresh_steps),
             deadline_at=deadline_at,
+            legacy_timer_resume_at=existing_resume_at,
             override_targets=dict(override_targets or {}),
+            explicit_gate_keys=_explicit_gate_keys(source),
         )
+        if resume:
+            self._ctx.gate_identity = gate_identity
+            self._ctx.pending_gates = {
+                str(gate["node_id"]): dict(gate) for gate in run_rec.get("pending_gates") or []
+            }
+            self._ctx.pending_gate_keys = {
+                str(gate["step_key"]): str(gate["node_id"])
+                for gate in self._ctx.pending_gates.values()
+                if gate.get("step_key")
+            }
+            replay = self.store.load_replay_state(run_id)
+            self._ctx.node_seq = int(replay.get("max_node_seq") or 0)
+            self._ctx.structural_nodes = list(replay.get("structural_nodes") or [])
         self._global_sem = asyncio.Semaphore(self._ctx.max_concurrency)
         self._target_sems = {}
         self._open_handles = []
@@ -959,6 +1523,8 @@ class WorkflowEngine:
                 await asyncio.sleep(0.1)
 
         try:
+            if self._auto_scan:
+                ensure_inventory_fresh(self.store)
             try:
                 loop.add_signal_handler(signal.SIGTERM, _trigger_cancel)
                 sigterm_installed = True
@@ -970,6 +1536,7 @@ class WorkflowEngine:
             watcher_task = asyncio.create_task(_watch_cancel())
             result = await main_task
             self._check_cancelled()
+            self._assert_pending_gates_clear(action="marking the workflow completed")
             if self._ctx.current_phase_id:
                 self.store.upsert_node(
                     run_id,
@@ -1111,11 +1678,13 @@ class WorkflowEngine:
 
     def _build_script_globals(self, *, args: dict[str, Any], cwd: Path, wf_id: str) -> dict[str, Any]:
         engine = self
+        approval_seq = 0
+        timer_seq = 0
 
         def phase(name: str) -> str:
             assert engine._ctx is not None
             engine._check_cancelled()
-            pid = engine._next_node_id("phase")
+            pid = engine._allocate_node_id("phase", structural_node_type="phase", structural_role=name)
             engine.store.upsert_node(
                 wf_id,
                 pid,
@@ -1278,13 +1847,68 @@ class WorkflowEngine:
             step_key: str | None = None,
             role: str | None = None,
         ) -> dict[str, Any]:
+            nonlocal approval_seq
             assert engine._ctx is not None
             engine._check_cancelled()
-            key = step_key or f"approval:{engine._ctx.step_counter + 1}"
+            approval_seq += 1
+            key = step_key or f"approval:auto:{approval_seq}"
+            role_text = role or prompt[:64] or "Approval Gate"
+            if step_key is None:
+                engine._adopt_legacy_gate(
+                    "approval",
+                    role=role_text,
+                    detail=prompt,
+                    deterministic_key=key,
+                )
+            else:
+                # An explicit key proves which persisted node this invocation owns,
+                # even for pre-change runs that recorded no key origin.
+                engine._claim_explicit_gate("approval", key)
+            gate = engine._claimed_pending_gate("approval", key)
+            if gate is not None:
+                node = engine._gate_node("approval", key, gate)
+                if node is None:
+                    engine._raise_gate_conflict(
+                        kind="approval",
+                        message=(
+                            f"Workflow '{wf_id}' lost approval gate {gate['node_id']} between the claim "
+                            "and its reach, so no approval can be recorded."
+                        ),
+                        context={"reason": "pending_gate_missing", "pending_gate": {"node_id": gate["node_id"]}},
+                    )
+                engine._require_recorded_gate(
+                    "approval", node, role=role_text, detail=prompt, key=key
+                )
+                # The replay reached the gate: this is the only point where a resume
+                # grants its approval. The store re-proves the epoch and pending state.
+                approved = engine.store.approve_pending_gate(
+                    wf_id,
+                    gate["node_id"],
+                    expected_epoch=engine._ctx.run_epoch,
+                    actor=engine._actor,
+                )
+                output = approved.get("output")
+                if (
+                    approved["status"] != "completed"
+                    or not approved["output_committed"]
+                    or not isinstance(output, dict)
+                    or output.get("approved") is not True
+                ):
+                    engine._raise_gate_conflict(
+                        kind="approval",
+                        message=(
+                            f"Workflow '{wf_id}' did not record approval for gate {gate['node_id']} "
+                            f"({approved['status']}), so downstream work stays blocked."
+                        ),
+                        context={"reason": "pending_gate_not_approved", "pending_gate": {"node_id": gate["node_id"]}},
+                    )
+                engine._forget_pending_gate(gate["node_id"])
+                return {"approved": True, "node_id": approved["node_id"], "reached": True}
             ckpt = engine._lookup_valid_checkpoint(wf_id, key, None)
             if ckpt is not None:
                 return {"approved": True, "from_checkpoint": True, "node_id": ckpt["node_id"]}
-            node_id = engine._next_node_id("approval")
+            engine._assert_pending_gates_clear(action="creating a new approval gate")
+            node_id = engine._allocate_node_id("approval", step_key=key, execute=True)
             engine.store.upsert_node(
                 wf_id,
                 node_id,
@@ -1292,11 +1916,13 @@ class WorkflowEngine:
                 parent_id=engine._ctx.current_phase_id,
                 node_type="step",
                 kind="approval",
-                role=role or prompt[:64] or "Approval Gate",
+                role=role_text,
                 status="waiting_input",
                 progress_note=prompt[:200],
+                gate_detail_hash=_gate_detail_digest("approval", prompt),
                 started_at=time.time(),
                 expected_epoch=engine._ctx.run_epoch,
+                key_origin="explicit" if step_key is not None else "auto",
             )
             raise _WorkflowPaused(prompt)
 
@@ -1306,13 +1932,98 @@ class WorkflowEngine:
             step_key: str | None = None,
             reason: str | None = None,
         ) -> dict[str, Any]:
+            nonlocal timer_seq
             assert engine._ctx is not None
             engine._check_cancelled()
-            key = step_key or f"sleep:{engine._ctx.step_counter + 1}"
-            if time.time() >= float(timestamp):
+            timer_seq += 1
+            key = step_key or f"sleep:auto:{timer_seq}"
+            role_text = reason or "Scheduled Wake"
+            requested_at = float(timestamp)
+            if step_key is None:
+                engine._adopt_legacy_gate(
+                    "timer",
+                    role=role_text,
+                    detail="",
+                    deterministic_key=key,
+                )
+            else:
+                engine._claim_explicit_gate("timer", key)
+            gate = engine._claimed_pending_gate("timer", key)
+            node = engine._gate_node("timer", key, gate)
+            if gate is not None and node is None:
+                engine._raise_gate_conflict(
+                    kind="timer",
+                    message=(
+                        f"Workflow '{wf_id}' lost timer {gate['node_id']} between the claim and its "
+                        "reach, so its recorded schedule cannot be applied."
+                    ),
+                    context={"reason": "pending_gate_missing", "pending_gate": {"node_id": gate["node_id"]}},
+                )
+            if gate is not None and node is not None:
+                engine._require_recorded_gate("timer", node, role=role_text, detail="", key=key)
+                deadline = engine._recorded_timer_deadline(node)
+                if time.time() < deadline:
+                    # The first recorded deadline is authoritative: a recomputed
+                    # timestamp may neither defer nor advance the original plan.
+                    engine.store.upsert_node(
+                        wf_id,
+                        node["node_id"],
+                        step_key=key,
+                        parent_id=engine._ctx.current_phase_id,
+                        node_type="step",
+                        kind="timer",
+                        role=role_text,
+                        status="paused",
+                        progress_note=reason or f"Resume at {int(deadline)}",
+                        gate_deadline_at=deadline,
+                        expected_epoch=engine._ctx.run_epoch,
+                    )
+                    raise _WorkflowPaused(reason or "scheduled_resume", resume_at=deadline)
+                now_ts = time.time()
+                engine.store.upsert_node(
+                    wf_id,
+                    node["node_id"],
+                    step_key=key,
+                    parent_id=engine._ctx.current_phase_id,
+                    node_type="step",
+                    kind="timer",
+                    role=role_text,
+                    status="completed",
+                    output={"woke_at": now_ts, "resume_at": deadline},
+                    output_committed=True,
+                    finished_at=now_ts,
+                    gate_deadline_at=deadline,
+                    expected_epoch=engine._ctx.run_epoch,
+                )
+                engine._forget_pending_gate(node["node_id"])
+                return {"woke": True, "resume_at": deadline}
+            if node is not None:
+                status = str(node["status"])
+                if status == "completed" and node["output_committed"]:
+                    # A timer that already fired must not pause again when the script
+                    # recomputes a later time on a following replay.
+                    output = node.get("output") if isinstance(node.get("output"), dict) else {}
+                    recorded = node.get("gate_deadline_at")
+                    woke_at = recorded if recorded is not None else output.get("resume_at")
+                    return {"woke": True, "resume_at": float(woke_at if woke_at is not None else requested_at)}
+                if status in ("paused", "waiting_input"):
+                    engine._raise_gate_conflict(
+                        kind="timer",
+                        message=(
+                            f"Workflow '{wf_id}' reached timer {node['node_id']} ({node.get('step_key')}) "
+                            f"that is still {status} but was not verified by this resume's claim."
+                        ),
+                        context={
+                            "reason": "pending_timer_unverified",
+                            "timer": {"node_id": node["node_id"], "step_key": node.get("step_key")},
+                            "current_gate": {"role": role_text, "step_key": key},
+                        },
+                    )
+            engine._assert_pending_gates_clear(action="creating a new timer")
+            if time.time() >= requested_at:
                 ckpt = engine._lookup_valid_checkpoint(wf_id, key, None)
                 if ckpt is None:
-                    node_id = engine._next_node_id("timer")
+                    node_id = engine._allocate_node_id("timer", step_key=key, execute=True)
                     now_ts = time.time()
                     engine.store.upsert_node(
                         wf_id,
@@ -1321,16 +2032,18 @@ class WorkflowEngine:
                         parent_id=engine._ctx.current_phase_id,
                         node_type="step",
                         kind="timer",
-                        role=reason or "Scheduled Wake",
+                        role=role_text,
                         status="completed",
-                        output={"woke_at": now_ts, "resume_at": float(timestamp)},
+                        output={"woke_at": now_ts, "resume_at": requested_at},
                         output_committed=True,
                         started_at=now_ts,
                         finished_at=now_ts,
+                        gate_deadline_at=requested_at,
                         expected_epoch=engine._ctx.run_epoch,
+                        key_origin="explicit" if step_key is not None else "auto",
                     )
-                return {"woke": True, "resume_at": float(timestamp)}
-            node_id = engine._next_node_id("timer")
+                return {"woke": True, "resume_at": requested_at}
+            node_id = engine._allocate_node_id("timer", step_key=key, execute=True)
             engine.store.upsert_node(
                 wf_id,
                 node_id,
@@ -1338,13 +2051,15 @@ class WorkflowEngine:
                 parent_id=engine._ctx.current_phase_id,
                 node_type="step",
                 kind="timer",
-                role=reason or "Scheduled Wake",
+                role=role_text,
                 status="paused",
-                progress_note=reason or f"Resume at {int(timestamp)}",
+                progress_note=reason or f"Resume at {int(requested_at)}",
                 started_at=time.time(),
+                gate_deadline_at=requested_at,
                 expected_epoch=engine._ctx.run_epoch,
+                key_origin="explicit" if step_key is not None else "auto",
             )
-            raise _WorkflowPaused(reason or "scheduled_resume", resume_at=float(timestamp))
+            raise _WorkflowPaused(reason or "scheduled_resume", resume_at=requested_at)
 
         return {
             "__builtins__": __builtins__,
@@ -1395,7 +2110,8 @@ class WorkflowEngine:
                 from_checkpoint=True,
             )
 
-        node_id = self._next_node_id("shell")
+        self._assert_pending_gates_clear(action="executing a shell step")
+        node_id = self._allocate_node_id("shell", step_key=step_key, execute=True)
         label = role or (cmd if isinstance(cmd, str) else " ".join(cmd))[:64]
         started = time.time()
         self.store.upsert_node(
@@ -1528,7 +2244,8 @@ class WorkflowEngine:
         if ckpt is not None:
             return ckpt.get("output")
 
-        node_id = self._next_node_id("llm")
+        self._assert_pending_gates_clear(action="executing an llm step")
+        node_id = self._allocate_node_id("llm", step_key=step_key, execute=True)
         started = time.time()
         probe_owner = f"{wf_id}:{node_id}"
 
@@ -1767,12 +2484,18 @@ class WorkflowEngine:
                     {"worktree_path": ckpt.get("worktree_path")} if ckpt.get("worktree_path") else None,
                 )
 
-        node_id = self._next_node_id("step")
+        self._assert_pending_gates_clear(action="executing an agent step")
+        node_id = self._allocate_node_id("step", step_key=step_key, execute=True)
         started = time.time()
         probe_owner = f"{wf_id}:{node_id}"
         prompt = spec.get("prompt") or ""
         if not prompt.strip():
             raise WorkflowError("usage_error", "agent() step requires a non-empty prompt.", EXIT_USAGE)
+        # Capture an uncommitted interrupted session before upsert_node mutates this
+        # node's status (replay reuses the same node id for a keyed step).
+        resumable_node: dict[str, Any] | None = None
+        if step_key and existing_session is None and not self._ctx.fresh_steps:
+            resumable_node = self.store.find_resumable_node(wf_id, step_key, input_hash)
 
         if existing_session is not None and existing_resolved is not None:
             resolution = {
@@ -1831,10 +2554,6 @@ class WorkflowEngine:
                 next_commands=[f"{self._corral_bin} workflow health", f"{self._corral_bin} workflow resume {wf_id}"],
                 context=err,
             )
-
-        resumable_node: dict[str, Any] | None = None
-        if step_key and existing_session is None and not self._ctx.fresh_steps:
-            resumable_node = self.store.find_resumable_node(wf_id, step_key, input_hash)
 
         worktree_info = existing_worktree
         exec_cwd = spec["cwd"]
@@ -2265,7 +2984,7 @@ class WorkflowEngine:
                 "usage_error", f"parallel() on_error must be 'fail_fast' or 'collect', got {on_error!r}.", EXIT_USAGE
             )
         wf_id = self._ctx.wf_id
-        group_id = self._next_node_id("group")
+        group_id = self._allocate_node_id("group", structural_node_type="group", structural_role=label)
         parent_before = self._ctx.current_phase_id
         started = time.time()
         self.store.upsert_node(

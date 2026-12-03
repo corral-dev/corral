@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any
 
-from corral_workflow.errors import EXIT_USAGE, WorkflowError
+from corral_workflow.errors import EXIT_CONFLICT, EXIT_USAGE, WorkflowError
 from corral_workflow.store import WorkflowStore, _pid_alive
 
 _OUTPUT_PREVIEW_MAX_BYTES = 64 * 1024
@@ -383,6 +383,16 @@ class WorkflowRpcServer:
                 }
             if action in {"resume", "resume_from_step", "override_target"}:
                 run_rec = self.store.get_workflow_run(wf_id)
+                live_owner = self.store.live_owner(wf_id)
+                if live_owner is not None:
+                    raise WorkflowError(
+                        "already_running",
+                        f"Workflow '{wf_id}' is already owned by live process {live_owner['owner_pid']}.",
+                        EXIT_CONFLICT,
+                        hint="Wait for the current owner to finish or cancel the workflow before resuming.",
+                        retryable=True,
+                        context={"wf_id": wf_id, **live_owner},
+                    )
                 argv = [
                     sys.executable,
                     "-m",

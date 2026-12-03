@@ -11633,6 +11633,34 @@ class SessionHudRenderTests(unittest.TestCase):
         self.assertIn("第5条", visible)
         self.assertEqual(hud._scroll, hud._max_scroll)  # noqa: SLF001
 
+    def test_appending_identical_prompt_follows_latest_after_reading(self) -> None:
+        from corral.ui.session_hud import SessionHud, summarize_user_messages
+
+        messages = [corral.ConversationMessage("user", f"prompt {i}") for i in range(20)]
+        hud = SessionHud()
+        hud.update_data(summarize_user_messages(messages), expanded=True)
+        hud.lines(40, 10)
+        self.assertTrue(hud._scroll_by(-6))  # noqa: SLF001
+        messages.append(corral.ConversationMessage("user", "prompt 19"))
+        hud.update_data(summarize_user_messages(messages), expanded=True)
+        hud.lines(40, 10)
+        self.assertEqual(hud._scroll, hud._max_scroll)  # noqa: SLF001
+        self.assertTrue(hud._stick_bottom)  # noqa: SLF001
+
+    def test_prepending_older_prompts_does_not_interrupt_reading(self) -> None:
+        from corral.ui.session_hud import SessionHud, summarize_user_messages
+
+        messages = [corral.ConversationMessage("user", f"prompt {i}") for i in range(10, 30)]
+        hud = SessionHud()
+        hud.update_data(summarize_user_messages(messages), expanded=True)
+        hud.lines(40, 10)
+        self.assertTrue(hud._scroll_by(-6))  # noqa: SLF001
+        older = [corral.ConversationMessage("user", f"prompt {i}") for i in range(10)]
+        hud.update_data(summarize_user_messages(older + messages), expanded=True)
+        hud.lines(40, 10)
+        self.assertFalse(hud._stick_bottom)  # noqa: SLF001
+        self.assertLess(hud._scroll, hud._max_scroll)  # noqa: SLF001
+
     def test_collapsing_resets_scroll(self) -> None:
         from corral.ui.session_hud import SessionHud, summarize_user_messages
 

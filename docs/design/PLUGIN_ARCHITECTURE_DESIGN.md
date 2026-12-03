@@ -638,3 +638,55 @@ Preserves Corral's single-screen TUI architecture (left sidebar + right split pa
    - `ios-sim` / `iPhone Max` (plus AppShelf upload fallback) verification of `HostSettingsView` → `HostPluginsView`: frame-0 cached render, pull-to-refresh, toggle/install/remove, and haptic feedback.
 4. **TUI:**
    - Isolated Textual Pilot test opening `PluginsModal`, toggling/listing plugins, and closing with `Esc` without interrupting active embedded panes.
+
+---
+
+## 12. Lifecycle Robustness & Regression Contracts (2026-12-02 review corrections)
+
+A focused review of the Wave 0–2 lifecycle code found four defects: destructive name handling, sibling-manifest coupling during index publication, an incorrect RPC bridge environment, and unstructured dispatch failures. The owner excluded compatibility with older Corral session-ID formats from the wider review fixes. The following behaviors are adopted requirements, not implementation notes.
+
+### 12.1 Name-Based Operations Are Validated and Contained
+
+Every lifecycle or repair operation that accepts a plugin name (`remove`, `enable`, `disable`, `upgrade`, `doctor --fix`, and their remote `plugin.*` callers) validates the name against the manifest grammar `[a-z0-9][a-z0-9-]{0,31}` **before** touching the filesystem. The resolved target must be a direct child of the resolved plugins root, and a plugin directory that is itself a symlink is rejected instead of followed.
+
+- Traversal (`..`, `.`, nested separators), absolute paths, and any other grammar violation fail with the structured `invalid_name` usage error (`exit 2` locally, `E_USAGE` over remote) and leave every file untouched.
+- Legitimate removal keeps working: a validated real directory under `~/.config/corral/plugins/<name>/` is removed with its owned `.venvs` entry and optional `--purge-state` data.
+- The remote security boundary is unchanged: read-only paired clients are rejected with `E_FORBIDDEN` before name handling, and a full-access client still receives the structured usage error instead of deleting anything.
+- An invalid-sibling error must never be reachable through a name that traverses outside the plugins root, and no error path may widen permissions or skip containment checks.
+
+### 12.2 Index Publication Is Isolated From Invalid Entries
+
+One invalid sibling `plugin.json` must not abort an unrelated lifecycle operation or desynchronize `index.json` from the filesystem.
+
+- Rebuilding the index scans every installed manifest, compiles entries and commands **only** from manifests that validate, and records the invalid directories in an additive `invalid` list (`{dir, error}`, extended by §12.6 for conflict isolation) inside `index.json`. A valid plugin operation therefore never fails because of an unrelated corrupt manifest.
+- Invalid entries are never reported as healthy. `corral plugin list`, the remote `plugin.list`/`plugin.watch` snapshot, and `corral plugin doctor` surface them with an unhealthy status/issue; they are excluded from command routing, capabilities, and hide prefixes.
+- Mutation order keeps state coherent on partial failure. Removal moves the plugin directory aside, publishes the index, and only then deletes the retired directory; if publication fails, the directory is restored. Enabling/disabling writes the manifest, publishes the index, and restores the previous manifest bytes on publication failure. `install`/`upgrade` keep their existing staged rollback.
+- `corral plugin doctor --fix` always republishes a coherent index, including when invalid manifests remain, sets `index_rebuilt`, and still lists every invalid manifest as an unhealthy check. It does not invent or delete a corrupt manifest, and it never marks a corrupt plugin healthy. A corrupt directory is recoverable through the existing explicit paths: `corral plugin remove <name>` then `corral plugin install <name>` (official bundles) or the recorded local source; the client catalog hides a name while an installed directory of that name exists.
+
+### 12.3 Remote RPC Bridges Use the Real Plugin Environment Contract
+
+`PluginRpcManager._get_or_spawn` builds the bridge environment with `plugins.build_plugin_env(spec)` — the same `CORRAL_BIN`, `CORRAL_CORE_VERSION`, `CORRAL_PLUGIN_NAME`, `CORRAL_PLUGIN_DIR`, `CORRAL_CONFIG_DIR`, `CORRAL_STATE_DIR`, `CORRAL_CACHE_DIR`, `CORRAL_ACTIVE_RUNTIMES`, and `CORRAL_REMOTE_SOCKET` contract used for CLI dispatch. It applies `plugins.dependency_exec_env(spec, argv)` overrides (resolved dependency paths, or removal of stale variables plus their error markers), and it verifies the entrypoint with the shared `exec_plugin` verification (resolved containment inside the plugin directory plus executable safety) before spawning. A raw `os.environ` fallback is prohibited: a bridge child that cannot be given the documented contract fails with `E_UNAVAILABLE` instead of running with an unverified environment.
+
+### 12.4 Plugin Dispatch Errors Are Structured
+
+`bootstrap.py` converts any `PluginError` raised while resolving or executing a plugin command into the shared agent-friendly envelope: `--json` (or a non-TTY stdout) prints `{ok:false, error:{code,message,hint,next_commands}, meta}` and exits with the error's exit code; an interactive terminal prints the message and hint to stderr. A corrupted or missing entrypoint can no longer escape as a Python traceback with exit status 1.
+
+### 12.5 Regression Coverage
+
+Focused deterministic tests cover each contract: name traversal/absolute/`.` rejection plus legitimate removal and readonly denial through both direct and remote RPC paths; invalid-sibling isolation during remove/toggle and `doctor --fix` recovery, including publication-failure rollback; command-conflict isolation, explicit install/enable rejection and removal-time skill ordering (§12.6, §12.7); the RPC bridge environment (child observes `CORRAL_PLUGIN_DIR`/`CORRAL_STATE_DIR`) and dependency override application; and structured dispatch failures for `--json` and TTY output. Tests use temporary `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` with `CORRAL_SKILL_SYNC_BACKEND=none` and never touch a developer's real plugin directory.
+
+### 12.6 Command Conflicts Are Isolated, Never Fatal (2026-12-02 follow-up)
+
+§12.2 isolated schema-invalid manifests only. A sibling directory dropped directly at `~/.config/corral/plugins/<dir>/plugin.json` that validates but re-claims a top-level command already owned by an installed plugin still made index compilation raise `command_conflict`, so an unrelated `remove`, `enable`/`disable` or `doctor --fix` failed and no coherent index was published. Isolation now covers conflicts as well.
+
+- Compiling the index never raises for a conflicting claim. Every top-level command has exactly one owner and every other claimant is isolated; lifecycle operations for unrelated plugins succeed and republish the index.
+- Ownership evidence comes from the previous `index.json` `commands` map. An installed, enabled plugin that already owned the command keeps it; a directory that newly appears never displaces it. A command published for a plugin that no longer provides it (removed or disabled) is not inherited by a directory that never appeared in the previous index; that claimant is isolated as `vacated` until an explicit `install`/`enable` approves it. With no prior evidence (first build, or a missing/corrupt `index.json`) every claimant of that command is isolated — Core fails closed instead of picking one arbitrarily — and the conflict is reported as `unresolved`.
+- Isolation is sticky. A plugin recorded as command-conflicting in the previous index stays isolated until an explicit operator action approves its claims: `corral plugin install <name>` (re-staging the directory) or `corral plugin enable <name>` once the competing claim is gone. Removing or disabling the colliding owner therefore never silently hands its command to an untrusted directory. Disabling an isolated plugin drops its isolation record (it claims nothing); its later enable is the explicit approval.
+- Rejection of new claims is unchanged. `corral plugin install` / `corral plugin enable` still fail with `command_conflict` (exit 5; remote `E_CONFLICT`) when the requested claim collides with the current owner, before any directory or manifest mutation.
+- An isolated plugin contributes no command routing, `session_hide_prefixes`, `remote_namespaces`, or RPC bridge namespace. It is recorded in `index.json` `invalid` as `{dir, name, reason: "command_conflict", command, owner, state, error}` with `state` one of `conflict`, `vacated`, `unresolved`; `corral plugin list`, the TUI plugin modal, and the remote `plugin.list`/`plugin.watch` snapshot report `status: "command_conflict"` with the conflict as the issue, and `corral plugin doctor` reports a failing check, so `healthy` stays false while the conflict exists. `doctor --fix` reports the conflict and takes no repair or skill action for an isolated plugin; it never edits or deletes the claimant's manifest.
+- Dispatch stays explicit: a command provided only by an isolated plugin returns the structured `plugin_conflict` error (exit 5) with `next_commands` for `plugin list` and `plugin remove <name>`, instead of "unknown command", a silent fallback, or a traceback. Official bundled and `PATH` fallbacks keep their existing precedence, so an isolated directory cannot block them.
+- Two directories declaring the same manifest `name` are contained as well. The directory whose name equals its manifest name wins (the installer invariant `plugins/<name>/`); a duplicate is recorded as an invalid entry and never overrides the installed plugin's entrypoint, commands, or capabilities.
+
+### 12.7 Removal Unsyncs Skills Only After Publication
+
+`remove_plugin` previously removed delegated skill registrations before retiring the directory and publishing the index. A publication failure restored the directory while the user's runtime skill links stayed removed. The order is now: move the directory aside, publish the index, and only after successful publication unsync the delegated skills (reading skill names from the retired copy) and delete it. A failed publication restores the directory with its skill registrations intact, and a successful removal still reports `skill_sync`.

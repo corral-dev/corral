@@ -194,6 +194,45 @@ def _resolve_inside(plugin_dir: Path, rel_path: str, *, field_name: str) -> Path
     return resolved
 
 
+def _validated_plugin_name(name: Any) -> str:
+    """Validate a caller-supplied plugin name before any filesystem access."""
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        raise PluginError(
+            "invalid_name",
+            f"Invalid plugin name {name!r}; expected {_NAME_RE.pattern}.",
+            EXIT_USAGE,
+            hint="Pass an installed plugin name such as 'workflow'.",
+        )
+    return name
+
+
+def _contained_plugin_dir(root: Path, name: Any) -> Path:
+    """Resolve ``<plugins root>/<name>`` and require direct, symlink-free containment.
+
+    Lifecycle mutations only ever operate on the real directory the installer
+    created; a traversing name or a symlinked plugin directory is rejected
+    before anything is read, written, or removed.
+    """
+    validated = _validated_plugin_name(name)
+    resolved_root = root.expanduser().resolve()
+    candidate = resolved_root / validated
+    if candidate.is_symlink():
+        raise PluginError(
+            "unsafe_plugin_path",
+            f"Refusing to manage symlinked plugin directory: {candidate}",
+            EXIT_CONFLICT,
+            hint="Remove the symlink manually, then reinstall the plugin.",
+        )
+    resolved = candidate.resolve()
+    if resolved.parent != resolved_root:
+        raise PluginError(
+            "unsafe_plugin_path",
+            f"Plugin directory resolves outside {resolved_root}: {candidate}",
+            EXIT_CONFLICT,
+        )
+    return resolved
+
+
 def _is_executable_safe(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -368,7 +407,7 @@ def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool =
             EXIT_USAGE,
         )
     name = data.get("name")
-    if not isinstance(name, str) or not _NAME_RE.match(name):
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
         raise PluginError("invalid_manifest", f"Invalid plugin name {name!r}.", EXIT_USAGE)
     version = data.get("version")
     if not isinstance(version, str) or not version.strip():
@@ -449,10 +488,18 @@ def validate_manifest(data: Any, plugin_dir: Path, *, require_entrypoint: bool =
 
 
 def _scan_installed_manifests(root: Path) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
+    """Validate installed manifests, isolating corrupt and duplicate entries.
+
+    A directory whose name matches its manifest name is the layout the
+    installer creates (``plugins/<name>/``) and wins over any other directory
+    declaring the same name, so a dropped sibling can never take over an
+    installed plugin's entrypoint, commands, or capabilities.
+    """
     loaded: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, str]] = []
     if not root.is_dir():
         return loaded, errors
+    candidates: dict[str, list[tuple[bool, Path, dict[str, Any]]]] = {}
     for entry in sorted(root.iterdir()):
         if not entry.is_dir() or entry.name.startswith("."):
             continue
@@ -462,14 +509,145 @@ def _scan_installed_manifests(root: Path) -> tuple[dict[str, dict[str, Any]], li
         try:
             raw = _read_json(manifest_path)
             validated = validate_manifest(raw, entry, require_entrypoint=False)
-            loaded[validated["name"]] = validated
         except (OSError, ValueError, PluginError) as exc:
             errors.append({"dir": str(entry), "error": str(exc)})
+            continue
+        candidates.setdefault(validated["name"], []).append((entry.name == validated["name"], entry, validated))
+    for name in sorted(candidates):
+        group = candidates[name]
+        chosen = next((spec for preferred, _, spec in group if preferred), group[0][2])
+        loaded[name] = chosen
+        for _, entry, spec in group:
+            if spec is chosen:
+                continue
+            errors.append(
+                {
+                    "dir": str(entry),
+                    "reason": "duplicate_name",
+                    "error": f"Duplicate plugin name {name!r}; already provided by {chosen['plugin_dir']}.",
+                }
+            )
     return loaded, errors
 
 
-def _compile_index(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _previous_index(p_root: Path) -> dict[str, Any] | None:
+    """Read the published index as ownership evidence before it is rewritten."""
+    path = p_root / "index.json"
+    if not path.is_file():
+        return None
+    try:
+        data = _read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        return None
+    return data
+
+
+def _previous_command_owners(previous: dict[str, Any] | None) -> dict[str, str]:
+    raw = (previous or {}).get("commands")
+    if not isinstance(raw, dict):
+        return {}
+    return {cmd: owner for cmd, owner in raw.items() if isinstance(cmd, str) and isinstance(owner, str)}
+
+
+def _previous_plugin_names(previous: dict[str, Any] | None) -> set[str]:
+    plugins = (previous or {}).get("plugins")
+    if not isinstance(plugins, dict):
+        return set()
+    return {name for name in plugins if isinstance(name, str)}
+
+
+def _previous_conflicts(previous: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+    """Return plugins the previous index isolated over a command conflict."""
+    invalid = (previous or {}).get("invalid")
+    out: dict[str, dict[str, str]] = {}
+    if not isinstance(invalid, list):
+        return out
+    for entry in invalid:
+        if not isinstance(entry, dict) or entry.get("reason") != "command_conflict":
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name:
+            out[name] = {
+                "command": str(entry.get("command") or ""),
+                "owner": str(entry.get("owner") or ""),
+                "state": str(entry.get("state") or ""),
+            }
+    return out
+
+
+def _compile_index(
+    manifests: dict[str, dict[str, Any]],
+    *,
+    errors: list[dict[str, str]] | None = None,
+    previous: dict[str, Any] | None = None,
+    approve: frozenset[str] | set[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Compile manifests into the index without failing on conflicting claims.
+
+    Every top-level command has exactly one owner; any other enabled claimant
+    is isolated and reported under ``invalid``. The previous index decides
+    which installed plugin already owned a contested command, and an isolated
+    plugin stays isolated until ``approve`` names it through an explicit
+    ``install``/``enable``. With no ownership evidence every claimant of the
+    contested command is isolated so Core fails closed instead of letting a
+    dropped directory take the command.
+    """
+    approved = set(approve)
+    prior_owners = _previous_command_owners(previous)
+    prior_conflicts = _previous_conflicts(previous)
+    prior_plugins = _previous_plugin_names(previous)
+    claimants: dict[str, list[str]] = {}
+    isolated: dict[str, dict[str, str]] = {}
+    for name in sorted(manifests):
+        spec = manifests[name]
+        if not spec.get("enabled", True):
+            continue
+        recorded = prior_conflicts.get(name)
+        if recorded is not None and name not in approved:
+            isolated[name] = dict(recorded)
+            continue
+        for cmd in spec["commands"]:
+            claimants.setdefault(cmd, []).append(name)
+
     commands_map: dict[str, str] = {}
+    for cmd in sorted(claimants):
+        names = claimants[cmd]
+        prior_owner = prior_owners.get(cmd)
+        if prior_owner in names:
+            owner = prior_owner
+        elif len(names) == 1:
+            candidate = names[0]
+            if (
+                prior_owner is not None
+                and prior_owner != candidate
+                and candidate not in prior_plugins
+                and candidate not in approved
+            ):
+                # The command was published for another plugin that no longer
+                # provides it. A directory that never appeared in the index
+                # must not inherit it without an explicit install/enable.
+                isolated.setdefault(
+                    candidate, {"command": cmd, "owner": prior_owner, "state": "vacated"}
+                )
+                continue
+            owner = candidate
+        else:
+            for name in names:
+                isolated.setdefault(name, {"command": cmd, "owner": "", "state": "unresolved"})
+            continue
+        commands_map[cmd] = owner
+        for name in names:
+            if name != owner:
+                isolated.setdefault(name, {"command": cmd, "owner": owner, "state": "conflict"})
+
+    # A plugin isolated by a later claim (e.g. one of several commands it owns)
+    # never keeps routing for its other commands either.
+    for cmd, owner in list(commands_map.items()):
+        if owner in isolated:
+            del commands_map[cmd]
+
     hide_prefixes: list[str] = []
     hide_seen: set[str] = set()
     remote_namespaces: dict[str, str] = {}
@@ -478,16 +656,7 @@ def _compile_index(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
     for name in sorted(manifests):
         spec = manifests[name]
         enabled = bool(spec.get("enabled", True))
-        if enabled:
-            for cmd in spec["commands"]:
-                owner = commands_map.get(cmd)
-                if owner is not None and owner != name:
-                    raise PluginError(
-                        "command_conflict",
-                        f"Command {cmd!r} is claimed by both {owner!r} and {name!r}.",
-                        EXIT_CONFLICT,
-                    )
-                commands_map[cmd] = name
+        if enabled and name not in isolated:
             for prefix in spec.get("session_hide_prefixes") or []:
                 if prefix not in hide_seen:
                     hide_seen.add(prefix)
@@ -513,7 +682,46 @@ def _compile_index(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "source": spec.get("source") or {},
         }
 
-    return {
+    invalid: list[dict[str, str]] = [{str(k): str(v) for k, v in err.items()} for err in errors or []]
+    for name in sorted(isolated):
+        conflict = isolated[name]
+        cmd = conflict.get("command") or ""
+        owner = conflict.get("owner") or ""
+        state = conflict.get("state") or "conflict"
+        enable_cmd = f"{corral_bin()} plugin enable {name}"
+        if not cmd:
+            error = (
+                "A previous index publication isolated this plugin over a command conflict; "
+                f"run '{enable_cmd}' to approve its claims."
+            )
+        elif state == "unresolved":
+            error = (
+                f"Command {cmd!r} has conflicting claimants and no recorded owner; "
+                f"run '{enable_cmd}' to approve this plugin's claims."
+            )
+        elif state == "vacated":
+            error = (
+                f"Command {cmd!r} was published for plugin {owner!r}, which no longer provides it; "
+                f"this plugin stays isolated until its claims are approved with '{enable_cmd}' or a reinstall."
+            )
+        else:
+            error = (
+                f"Command {cmd!r} is also claimed by enabled plugin {owner!r}; "
+                "this plugin stays isolated until the conflict is resolved."
+            )
+        invalid.append(
+            {
+                "dir": manifests[name]["plugin_dir"],
+                "name": name,
+                "reason": "command_conflict",
+                "command": cmd,
+                "owner": owner,
+                "state": state,
+                "error": error,
+            }
+        )
+
+    index: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "commands": commands_map,
@@ -521,23 +729,44 @@ def _compile_index(manifests: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "remote_namespaces": remote_namespaces,
         "plugins": plugins_entries,
     }
+    if invalid:
+        index["invalid"] = invalid
+    return index
 
 
-def rebuild_index(root: Path | str | None = None) -> dict[str, Any]:
-    """Scan installed manifests, detect collisions, and atomically write ``index.json``."""
+def rebuild_index(
+    root: Path | str | None = None,
+    *,
+    approve: frozenset[str] | set[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Scan installed manifests, isolate conflicting claims, and write ``index.json``.
+
+    A corrupt, duplicate, or command-conflicting sibling is isolated instead of
+    aborting an unrelated lifecycle operation: valid plugins are still
+    published while the offending directories are recorded under ``invalid`` so
+    ``plugin list``, the remote snapshot and ``plugin doctor`` report them as
+    unhealthy. ``approve`` names a plugin whose claims an explicit
+    ``install``/``enable`` has just authorized.
+    """
     p_root = plugins_dir(root)
+    previous = _previous_index(p_root)
     manifests, errors = _scan_installed_manifests(p_root)
-    if errors:
-        first = errors[0]
-        raise PluginError(
-            "invalid_manifest",
-            f"Invalid plugin manifest in {first['dir']}: {first['error']}",
-            EXIT_ERROR,
-        )
-    index = _compile_index(manifests)
-    if manifests or (p_root / "index.json").exists():
+    index = _compile_index(manifests, errors=errors, previous=previous, approve=approve)
+    if manifests or index.get("invalid") or (p_root / "index.json").exists():
         _atomic_write_json(p_root / "index.json", index, mode=0o600)
     return index
+
+
+def _isolated_plugin_names(index: dict[str, Any]) -> set[str]:
+    """Names the published index isolated over a command conflict."""
+    out: set[str] = set()
+    for entry in index.get("invalid") or []:
+        if not isinstance(entry, dict) or entry.get("reason") != "command_conflict":
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name:
+            out.add(name)
+    return out
 
 
 def _empty_index() -> dict[str, Any]:
@@ -582,9 +811,9 @@ def load_index(root: Path | str | None = None) -> dict[str, Any]:
         observe.event("plugin_index_fallback", path=str(index_path))
     except Exception:
         pass
-    manifests, _ = _scan_installed_manifests(p_root)
+    manifests, errors = _scan_installed_manifests(p_root)
     try:
-        return _compile_index(manifests)
+        return _compile_index(manifests, errors=errors)
     except PluginError:
         return _empty_index()
 
@@ -632,6 +861,40 @@ def resolve_disabled_command(cmd: str, *, root: Path | str | None = None) -> dic
     return None
 
 
+def resolve_conflicting_command(cmd: str, *, root: Path | str | None = None) -> dict[str, Any] | None:
+    """Resolve a command only an isolated (conflict) plugin claims.
+
+    Gives dispatch a precise ``plugin_conflict`` error instead of reporting an
+    installed-but-isolated plugin command as unknown.
+    """
+    if not cmd or cmd in RESERVED_COMMANDS:
+        return None
+    index = load_index(root)
+    plugins_map = index.get("plugins") if isinstance(index.get("plugins"), dict) else {}
+    conflicts: dict[str, dict[str, Any]] = {}
+    for entry in index.get("invalid") or []:
+        if not isinstance(entry, dict) or entry.get("reason") != "command_conflict":
+            continue
+        plugin_dir = str(entry.get("dir") or "")
+        name = str(entry.get("name") or "") or Path(plugin_dir).name
+        if name:
+            conflicts[name] = entry
+    for name in sorted(conflicts):
+        entry = conflicts[name]
+        spec = plugins_map.get(name) if isinstance(plugins_map.get(name), dict) else {}
+        claims = list(spec.get("commands") or [])
+        if cmd != entry.get("command") and cmd not in claims:
+            continue
+        return {
+            "name": name,
+            "command": cmd,
+            "owner": str(entry.get("owner") or ""),
+            "dir": str(entry.get("dir") or ""),
+            "issue": str(entry.get("error") or ""),
+        }
+    return None
+
+
 def resolve_path_plugin(cmd: str) -> str | None:
     """Resolve a standalone ``corral-<cmd>`` binary on ``PATH`` (e.g. external tools)."""
     if not cmd or cmd in RESERVED_COMMANDS or not _CMD_RE.match(cmd):
@@ -654,8 +917,9 @@ def remote_capabilities(root: Path | str | None = None) -> dict[str, dict[str, A
     except Exception:
         return {}
     out: dict[str, dict[str, Any]] = {}
+    isolated = _isolated_plugin_names(index)
     for name, entry in sorted((index.get("plugins") or {}).items()):
-        if not isinstance(entry, dict) or not entry.get("enabled", True):
+        if not isinstance(entry, dict) or not entry.get("enabled", True) or name in isolated:
             continue
         namespaces = [ns for ns in (entry.get("remote_namespaces") or []) if isinstance(ns, str) and ns]
         if namespaces:
@@ -720,16 +984,17 @@ def describe_plugin_commands(target: str, *, root: Path | str | None = None) -> 
     """
     index = load_index(root)
     plugins_map = index.get("plugins") or {}
+    isolated = _isolated_plugin_names(index)
 
     # 1. Exact plugin name or top-level command alias -> list plugin subcommands
     matched_plugin_name: str | None = None
-    if target in plugins_map and plugins_map[target].get("enabled", True):
+    if target in plugins_map and plugins_map[target].get("enabled", True) and target not in isolated:
         matched_plugin_name = target
     elif target in (index.get("commands") or {}):
         matched_plugin_name = index["commands"][target]
     if matched_plugin_name and matched_plugin_name in plugins_map:
         entry = plugins_map[matched_plugin_name]
-        if entry.get("enabled", True):
+        if entry.get("enabled", True) and matched_plugin_name not in isolated:
             cmds = _read_plugin_commands(entry)
             return ("group", [_format_describe_entry(spec, full=False) for spec in cmds])
 
@@ -737,7 +1002,7 @@ def describe_plugin_commands(target: str, *, root: Path | str | None = None) -> 
     parts = target.split(None, 1)
     alias_owner = (index.get("commands") or {}).get(parts[0]) if parts else None
     for pname, entry in sorted(plugins_map.items()):
-        if not isinstance(entry, dict) or not entry.get("enabled", True):
+        if not isinstance(entry, dict) or not entry.get("enabled", True) or pname in isolated:
             continue
         cmds = _read_plugin_commands(entry)
         for spec in cmds:
@@ -959,9 +1224,19 @@ def dependency_exec_env(plugin: dict[str, Any], argv: list[str]) -> dict[str, st
     return overrides
 
 
-def exec_plugin(plugin: dict[str, Any], argv: list[str]) -> int:
-    """Execute an installed plugin entrypoint with injected Corral context."""
-    entrypoint = Path(str(plugin["entrypoint"]))
+def verify_plugin_entrypoint(plugin: dict[str, Any]) -> Path:
+    """Return an entrypoint path after shared containment and executable checks."""
+    entrypoint = Path(str(plugin.get("entrypoint") or ""))
+    plugin_dir = str(plugin.get("plugin_dir") or "")
+    if plugin_dir:
+        try:
+            entrypoint.resolve().relative_to(Path(plugin_dir).resolve())
+        except ValueError as exc:
+            raise PluginError(
+                "invalid_entrypoint",
+                f"Plugin entrypoint escapes its plugin directory: {entrypoint}",
+                EXIT_ERROR,
+            ) from exc
     if not _is_executable_safe(entrypoint):
         raise PluginError(
             "invalid_entrypoint",
@@ -970,6 +1245,12 @@ def exec_plugin(plugin: dict[str, Any], argv: list[str]) -> int:
             hint=f"Run '{corral_bin()} plugin doctor --fix'",
             next_commands=[f"{corral_bin()} plugin doctor --fix"],
         )
+    return entrypoint
+
+
+def exec_plugin(plugin: dict[str, Any], argv: list[str]) -> int:
+    """Execute an installed plugin entrypoint with injected Corral context."""
+    entrypoint = verify_plugin_entrypoint(plugin)
     env = build_plugin_env(plugin)
     try:
         dependency_env = dependency_exec_env(plugin, argv)
@@ -1497,7 +1778,7 @@ def install_plugin(
             os.replace(dest_dir, backup)
         os.replace(staging, dest_dir)
         activated = True
-        index = rebuild_index(p_root)
+        index = rebuild_index(p_root, approve=(name,))
         if backup is not None and backup.exists():
             _remove_plugin_venv(backup, p_root, name=name)
             shutil.rmtree(backup, ignore_errors=True)
@@ -1553,6 +1834,8 @@ def upgrade_plugin(
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
+    if name is not None:
+        name = _validated_plugin_name(name)
     index = load_index(p_root)
     plugins_map = index.get("plugins") or {}
     targets = sorted(plugins_map) if all_plugins else ([name] if name else [])
@@ -1603,15 +1886,21 @@ def remove_plugin(
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
-    dest_dir = p_root / name
-    if not dest_dir.exists():
+    dest_dir = _contained_plugin_dir(p_root, name)
+    if not dest_dir.is_dir():
         raise PluginError("not_found", f"Plugin {name!r} is not installed.", EXIT_NOT_FOUND)
     skills_dir: str | None = None
+    skills_dir_rel: str | None = None
     manifest_path = dest_dir / "plugin.json"
     if manifest_path.is_file():
         try:
             validated = validate_manifest(_read_json(manifest_path), dest_dir, require_entrypoint=False)
             skills_dir = validated.get("skills_dir")
+            if skills_dir:
+                try:
+                    skills_dir_rel = str(Path(skills_dir).relative_to(dest_dir))
+                except ValueError:
+                    skills_dir_rel = None
         except (OSError, ValueError, PluginError):
             skills_dir = None
     removed_state: list[str] = []
@@ -1632,15 +1921,32 @@ def remove_plugin(
             out_rm_dry["skill_sync"] = unsync_plugin_skills(name, skills_dir, dry_run=True)
         return out_rm_dry
     skill_sync_result: dict[str, Any] | None = None
-    if sync_skills:
-        skill_sync_result = unsync_plugin_skills(name, skills_dir, dry_run=False)
-    _remove_plugin_venv(dest_dir, p_root, name=name)
-    shutil.rmtree(dest_dir)
-    if purge_state:
-        unregister_hidden_session(owner=name)
-        for sp in removed_state:
-            shutil.rmtree(sp, ignore_errors=True)
-    rebuild_index(p_root)
+    # Retire the directory atomically, publish a coherent index, then delete.
+    # A failed publication restores the removed plugin instead of leaving
+    # ``index.json`` desynchronized from the filesystem.
+    retired_dir = p_root / f".trash-{name}-{os.getpid()}-{int(time.time() * 1000)}"
+    if retired_dir.exists():
+        shutil.rmtree(retired_dir, ignore_errors=True)
+    os.replace(dest_dir, retired_dir)
+    try:
+        rebuild_index(p_root)
+    except Exception:
+        os.replace(retired_dir, dest_dir)
+        raise
+    # Publication succeeded: only now remove the user-visible registrations, so
+    # a failed publication cannot leave skills unregistered for a plugin that
+    # is still installed. Skill names are read from the retired copy.
+    try:
+        if sync_skills:
+            retired_skills = str(retired_dir / skills_dir_rel) if skills_dir_rel else skills_dir
+            skill_sync_result = unsync_plugin_skills(name, retired_skills, dry_run=False)
+        if purge_state:
+            unregister_hidden_session(owner=name)
+            for sp in removed_state:
+                shutil.rmtree(sp, ignore_errors=True)
+    finally:
+        _remove_plugin_venv(retired_dir, p_root, name=name)
+        shutil.rmtree(retired_dir, ignore_errors=True)
     out_rm: dict[str, Any] = {
         "action": "remove",
         "dry_run": False,
@@ -1663,11 +1969,12 @@ def set_plugin_enabled(
     root: Path | str | None = None,
 ) -> dict[str, Any]:
     p_root = plugins_dir(root)
-    manifest_path = p_root / name / "plugin.json"
+    plugin_dir = _contained_plugin_dir(p_root, name)
+    manifest_path = plugin_dir / "plugin.json"
     if not manifest_path.is_file():
         raise PluginError("not_found", f"Plugin {name!r} is not installed.", EXIT_NOT_FOUND)
     raw = _read_json(manifest_path)
-    validated = validate_manifest(raw, manifest_path.parent, require_entrypoint=False)
+    validated = validate_manifest(raw, plugin_dir, require_entrypoint=False)
     if enabled:
         idx = load_index(p_root)
         for cmd in validated["commands"]:
@@ -1679,9 +1986,14 @@ def set_plugin_enabled(
                     EXIT_CONFLICT,
                 )
     if not dry_run:
+        previous = dict(raw)
         raw["enabled"] = bool(enabled)
         _atomic_write_json(manifest_path, raw, mode=0o600)
-        rebuild_index(p_root)
+        try:
+            rebuild_index(p_root, approve=(name,) if enabled else ())
+        except Exception:
+            _atomic_write_json(manifest_path, previous, mode=0o600)
+            raise
     skill_sync_result: dict[str, Any] | None = None
     if sync_skills:
         if enabled:
@@ -1703,9 +2015,10 @@ def set_plugin_enabled(
 def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
     p_root = plugins_dir(root)
     index = load_index(p_root)
+    isolated = _isolated_plugin_names(index)
     items: list[dict[str, Any]] = []
     for name, entry in sorted((index.get("plugins") or {}).items()):
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or name in isolated:
             continue
         ep = Path(str(entry.get("entrypoint") or ""))
         status = "ready"
@@ -1734,6 +2047,33 @@ def list_plugins(*, root: Path | str | None = None) -> dict[str, Any]:
         if dependency_results:
             item["external_dependencies"] = dependency_results
         items.append(item)
+    # Invalid and conflict-isolated manifests never disappear silently or count
+    # as healthy: surface them with an unhealthy status so list/remote snapshots
+    # report the issue.
+    for invalid_entry in index.get("invalid") or []:
+        if not isinstance(invalid_entry, dict):
+            continue
+        invalid_dir = str(invalid_entry.get("dir") or "")
+        invalid_name = str(invalid_entry.get("name") or "") or Path(invalid_dir).name
+        if not invalid_name:
+            continue
+        status = (
+            "command_conflict"
+            if str(invalid_entry.get("reason") or "") == "command_conflict"
+            else "invalid_manifest"
+        )
+        items.append(
+            {
+                "name": invalid_name,
+                "version": "",
+                "enabled": False,
+                "commands": [],
+                "runtime": "unknown",
+                "status": status,
+                "entrypoint": "",
+                "issue": str(invalid_entry.get("error") or "invalid plugin manifest"),
+            }
+        )
     # Also surface standalone PATH executables (e.g. corral-mytool), excluding reserved built-ins.
     path_plugins: list[dict[str, str]] = []
     seen_path_cmds: set[str] = set()
@@ -1772,11 +2112,29 @@ def _load_installed_spec(p_root: Path, name: str) -> dict[str, Any] | None:
         return None
 
 
+def _combine_issue(first: str | None, second: str | None) -> str | None:
+    if first and second:
+        return f"{first}; {second}"
+    return first or second
+
+
 def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict[str, Any]:
     p_root = plugins_dir(root)
+    previous = _previous_index(p_root)
     manifests, errors = _scan_installed_manifests(p_root)
     checks: list[dict[str, Any]] = []
     repaired: list[str] = []
+
+    # Command conflicts are reported per plugin and are never "repaired" by
+    # touching a manifest: they persist until the user resolves the claim.
+    conflict_issues: dict[str, str] = {}
+    compiled = _compile_index(manifests, errors=errors, previous=previous)
+    for entry in compiled.get("invalid") or []:
+        if not isinstance(entry, dict) or entry.get("reason") != "command_conflict":
+            continue
+        conflict_name = entry.get("name")
+        if isinstance(conflict_name, str) and conflict_name:
+            conflict_issues[conflict_name] = str(entry.get("error") or "command conflict")
 
     for err in errors:
         checks.append({"name": Path(err["dir"]).name, "ok": False, "issue": err["error"]})
@@ -1784,6 +2142,7 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
     for name, spec in sorted(manifests.items()):
         pdir = Path(spec["plugin_dir"])
         ep = Path(spec["entrypoint"])
+        conflict_issue = conflict_issues.get(name)
         issue: str | None = None
         if not ep.is_file():
             issue = f"missing entrypoint: {ep}"
@@ -1804,20 +2163,23 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
                     except OSError:
                         issue = "missing isolated .venv interpreter"
         if issue and fix:
-            src = spec.get("source") or {}
-            official = src.get("official_name")
-            src_path = src.get("path")
-            if official in OFFICIAL_PLUGINS or (src_path and Path(str(src_path)).is_dir()):
-                try:
-                    upgrade_plugin(name, sync_skills=False, root=p_root)
-                except PluginError as exc:
-                    issue = f"{issue}; repair failed: {exc.message}"
-                else:
-                    repaired.append(name)
-                    refreshed = _load_installed_spec(p_root, name)
-                    if refreshed is not None:
-                        spec = refreshed
-                    issue = None
+            if conflict_issue is not None:
+                issue = _combine_issue(issue, "repair skipped while the command conflict is unresolved")
+            else:
+                src = spec.get("source") or {}
+                official = src.get("official_name")
+                src_path = src.get("path")
+                if official in OFFICIAL_PLUGINS or (src_path and Path(str(src_path)).is_dir()):
+                    try:
+                        upgrade_plugin(name, sync_skills=False, root=p_root)
+                    except PluginError as exc:
+                        issue = f"{issue}; repair failed: {exc.message}"
+                    else:
+                        repaired.append(name)
+                        refreshed = _load_installed_spec(p_root, name)
+                        if refreshed is not None:
+                            spec = refreshed
+                        issue = None
         dependency_results: list[dict[str, Any]] = []
         if spec.get("external_dependencies"):
             dependency_results = plugin_dependency_status(spec, repair=fix)
@@ -1825,17 +2187,18 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
                 repaired.append(name)
             dependency_issue = _dependency_issue_summary(dependency_results)
             if dependency_issue:
-                issue = f"{issue}; {dependency_issue}" if issue else dependency_issue
+                issue = _combine_issue(issue, dependency_issue)
         skill_sync_info: dict[str, Any] | None = None
         if spec.get("skills_dir"):
-            if fix and issue is None:
+            if fix and issue is None and conflict_issue is None:
                 if spec.get("enabled", True):
                     skill_sync_info = sync_plugin_skills(name, spec["skills_dir"], dry_run=False)
                 else:
                     skill_sync_info = unsync_plugin_skills(name, spec["skills_dir"], dry_run=False)
             else:
                 skill_sync_info = plugin_skills_status(name, spec["skills_dir"])
-        check_entry: dict[str, Any] = {"name": name, "ok": issue is None, "issue": issue}
+        combined_issue = _combine_issue(conflict_issue, issue)
+        check_entry: dict[str, Any] = {"name": name, "ok": combined_issue is None, "issue": combined_issue}
         if dependency_results:
             check_entry["external_dependencies"] = dependency_results
         if skill_sync_info is not None:
@@ -1843,9 +2206,12 @@ def doctor_plugins(*, fix: bool = False, root: Path | str | None = None) -> dict
         checks.append(check_entry)
 
     index_rebuilt = False
-    if fix and not errors:
-        rebuild_index(p_root)
-        index_rebuilt = True
+    if fix:
+        try:
+            rebuild_index(p_root)
+            index_rebuilt = True
+        except Exception as exc:  # noqa: BLE001 - report a failed publication as a check
+            checks.append({"name": "index.json", "ok": False, "issue": str(exc) or exc.__class__.__name__})
     index_exists = (p_root / "index.json").is_file()
     return {
         "healthy": all(c["ok"] for c in checks) and not errors,

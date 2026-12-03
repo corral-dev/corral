@@ -1300,8 +1300,6 @@ def _dispatch_parsed(
                 None,
                 None,
             )
-        if args.from_step:
-            store.clear_checkpoints_from(args.wf_id, args.from_step, actor=actor)
         engine = WorkflowEngine(store, actor=actor, corral_bin=cbin, auto_scan=True)
         resumed = asyncio.run(
             engine.run_script(
@@ -1316,6 +1314,7 @@ def _dispatch_parsed(
                 override_targets={k: str(v) for k, v in overrides.items()},
                 update_script_snapshot=bool(args.allow_script_change),
                 fresh_steps=bool(args.fresh),
+                clear_from_step=args.from_step,
             )
         )
         return ok_envelope({"workflow": resumed}), None, None

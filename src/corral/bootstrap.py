@@ -37,6 +37,63 @@ def _migrate_pi_history() -> None:
         pass
 
 
+def _exit_plugin_error(exc, argv: list[str]) -> None:
+    """Render a plugin failure as the shared envelope (or stderr) and exit."""
+    import json
+
+    from corral.cli_contract import error_envelope
+
+    if "--json" in argv or not sys.stdout.isatty():
+        print(
+            json.dumps(
+                error_envelope(
+                    exc.code,
+                    exc.message,
+                    hint=exc.hint,
+                    next_commands=exc.next_commands,
+                ),
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(exc.message, file=sys.stderr)
+        if exc.hint:
+            print(exc.hint, file=sys.stderr)
+        elif exc.next_commands:
+            print("Next:", file=sys.stderr)
+            for command in exc.next_commands:
+                print(f"  {command}", file=sys.stderr)
+    raise SystemExit(exc.exit_code)
+
+
+def _exit_plugin_unavailable(
+    argv: list[str],
+    *,
+    code: str,
+    message: str,
+    hint: str,
+    next_commands: list[str],
+    terminal: str | None = None,
+) -> None:
+    """Report an installed plugin that cannot serve the command, then exit."""
+    import json
+
+    from corral.cli_contract import EXIT_CONFLICT, error_envelope
+
+    if "--json" in argv or not sys.stdout.isatty():
+        print(
+            json.dumps(
+                error_envelope(code, message, hint=hint, next_commands=next_commands),
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(terminal or message, file=sys.stderr)
+        if terminal is None:
+            print(hint, file=sys.stderr)
+    raise SystemExit(EXIT_CONFLICT)
+
+
 def main() -> None:
     argv = sys.argv[1:]
     # Runtime help after --no-keepalive belongs to the runtime passthrough route.
@@ -111,64 +168,84 @@ def main() -> None:
         from corral import plugins
         from corral.cli_contract import EXIT_NOT_FOUND, corral_bin, error_envelope
 
-        plugin = plugins.resolve_command(argv[0])
-        if plugin is not None:
-            raise SystemExit(plugins.exec_plugin(plugin, argv))
-        disabled = plugins.resolve_disabled_command(argv[0])
-        if disabled is not None:
-            import json
+        try:
+            plugin = plugins.resolve_command(argv[0])
+            if plugin is not None:
+                raise SystemExit(plugins.exec_plugin(plugin, argv))
+            disabled = plugins.resolve_disabled_command(argv[0])
+            if disabled is not None:
+                disabled_name = disabled["name"]
+                argv0 = argv[0]
+                enable_cmd = f"{corral_bin()} plugin enable {disabled_name}"
+                _exit_plugin_unavailable(
+                    argv,
+                    code="plugin_disabled",
+                    message=(
+                        f"Plugin '{disabled_name}' is installed but disabled (required for 'corral {argv0}')."
+                    ),
+                    hint=f"Enable it with: {enable_cmd}",
+                    next_commands=[enable_cmd],
+                    terminal=(
+                        f"Plugin '{disabled_name}' is installed but disabled. Enable with:\n  {enable_cmd}"
+                    ),
+                )
+            if plugins.use_bundled_a2a(argv[0]):
+                from corral.agent_api import dispatch
 
-            from corral.cli_contract import EXIT_CONFLICT
+                raise SystemExit(dispatch(argv))
+            path_bin = plugins.resolve_path_plugin(argv[0])
+            if path_bin is not None:
+                raise SystemExit(plugins.exec_path_plugin(path_bin, argv[1:]))
+            conflicted = plugins.resolve_conflicting_command(argv[0])
+            if conflicted is not None:
+                argv0 = argv[0]
+                conflicted_name = conflicted["name"]
+                list_cmd = f"{corral_bin()} plugin list"
+                remove_cmd = f"{corral_bin()} plugin remove {conflicted_name}"
+                reason = (
+                    f"its command is also claimed by enabled plugin '{conflicted['owner']}'"
+                    if conflicted.get("owner")
+                    else "no plugin could be established as the owner of its command"
+                )
+                _exit_plugin_unavailable(
+                    argv,
+                    code="plugin_conflict",
+                    message=(
+                        f"Plugin '{conflicted_name}' is installed but isolated because {reason} "
+                        f"(required for 'corral {argv0}')."
+                    ),
+                    hint=f"Inspect the conflict with: {list_cmd}; remove the isolated plugin with: {remove_cmd}",
+                    next_commands=[list_cmd, remove_cmd],
+                    terminal=(
+                        f"Plugin '{conflicted_name}' is installed but isolated by a command conflict. "
+                        f"Inspect it with:\n  {list_cmd}\nRemove it with:\n  {remove_cmd}"
+                    ),
+                )
+            official = plugins.official_hint_for_command(argv[0])
+            if official is not None:
+                import json
 
-            enable_cmd = f"{corral_bin()} plugin enable {disabled['name']}"
-            if "--json" in argv or not sys.stdout.isatty():
-                print(
-                    json.dumps(
-                        error_envelope(
-                            "plugin_disabled",
-                            f"Plugin '{disabled['name']}' is installed but disabled (required for 'corral {argv[0]}').",
-                            hint=f"Enable it with: {enable_cmd}",
-                            next_commands=[enable_cmd],
-                        ),
-                        ensure_ascii=False,
+                install_cmd = f"{corral_bin()} plugin install {official}"
+                if "--json" in argv or not sys.stdout.isatty():
+                    print(
+                        json.dumps(
+                            error_envelope(
+                                "plugin_not_installed",
+                                f"Plugin '{official}' is not installed (required for 'corral {argv[0]}').",
+                                hint=f"Install it with: {install_cmd}",
+                                next_commands=[install_cmd],
+                            ),
+                            ensure_ascii=False,
+                        )
                     )
-                )
-            else:
-                print(
-                    f"Plugin '{disabled['name']}' is installed but disabled. Enable with:\n  {enable_cmd}",
-                    file=sys.stderr,
-                )
-            raise SystemExit(EXIT_CONFLICT)
-        if plugins.use_bundled_a2a(argv[0]):
-            from corral.agent_api import dispatch
-
-            raise SystemExit(dispatch(argv))
-        path_bin = plugins.resolve_path_plugin(argv[0])
-        if path_bin is not None:
-            raise SystemExit(plugins.exec_path_plugin(path_bin, argv[1:]))
-        official = plugins.official_hint_for_command(argv[0])
-        if official is not None:
-            import json
-
-            install_cmd = f"{corral_bin()} plugin install {official}"
-            if "--json" in argv or not sys.stdout.isatty():
-                print(
-                    json.dumps(
-                        error_envelope(
-                            "plugin_not_installed",
-                            f"Plugin '{official}' is not installed (required for 'corral {argv[0]}').",
-                            hint=f"Install it with: {install_cmd}",
-                            next_commands=[install_cmd],
-                        ),
-                        ensure_ascii=False,
+                else:
+                    print(
+                        f"Plugin '{official}' is not installed. Install with:\n  {install_cmd}",
+                        file=sys.stderr,
                     )
-                )
-            else:
-                print(
-                    f"Plugin '{official}' is not installed. Install with:\n  {install_cmd}",
-                    file=sys.stderr,
-                )
-            raise SystemExit(EXIT_NOT_FOUND)
+                raise SystemExit(EXIT_NOT_FOUND)
+        except plugins.PluginError as exc:
+            _exit_plugin_error(exc, argv)
     # 命令拦截默认关闭：只有用户显式 `corral shim install` 才写 shell 配置。
     # 交互启动仍可补齐旧 Pi 历史；Agent 只读接口、管道和版本查询不碰迁移。
     if sys.stdin.isatty() and sys.stdout.isatty():

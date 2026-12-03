@@ -9,7 +9,6 @@ remote clients, and tears down idle bridges after ``idle_timeout`` seconds.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import threading
 import time
@@ -318,9 +317,23 @@ class PluginRpcManager:
 
             from corral import plugins
 
-            spec = resolved["spec"]
-            env = plugins._build_plugin_env(name, spec) if hasattr(plugins, "_build_plugin_env") else dict(os.environ)
-            argv = [resolved["entrypoint"], *resolved["rpc_args"]]
+            spec = dict(resolved["spec"])
+            spec["name"] = name
+            try:
+                entrypoint = plugins.verify_plugin_entrypoint(spec)
+            except plugins.PluginError as exc:
+                raise ActionError(protocol.E_UNAVAILABLE, exc.message) from exc
+            argv = [str(entrypoint), *resolved["rpc_args"]]
+            env = plugins.build_plugin_env(spec)
+            try:
+                dependency_env = plugins.dependency_exec_env(spec, argv)
+            except Exception:  # noqa: BLE001 - dependency recovery must never block the bridge
+                dependency_env = {}
+            for key, value in dependency_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
             bridge = _PluginBridgeProcess(
                 name,
                 argv,

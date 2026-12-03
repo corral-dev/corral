@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +30,7 @@ from corral_workflow.errors import (
 
 ENV_WORKFLOW_ROOT = "CORRAL_WORKFLOW_ROOT"
 STORE_FILENAME = "workflows.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS inventory_targets (
@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS workflow_nodes (
     worktree_path TEXT,
     attempt INTEGER NOT NULL DEFAULT 0,
     progress_note TEXT,
+    gate_detail_hash TEXT,
+    gate_deadline_at REAL,
     error_json TEXT,
     started_at REAL,
     finished_at REAL,
@@ -301,6 +303,9 @@ class WorkflowStore:
         if write:
             conn.execute("PRAGMA journal_mode=WAL")
             self._ensure_schema(conn)
+            # Schema migration may leave an implicit transaction open; callers that
+            # need one write transaction of their own must start from a clean state.
+            conn.commit()
         else:
             ver = conn.execute("PRAGMA user_version").fetchone()[0]
             if ver > SCHEMA_VERSION:
@@ -348,6 +353,10 @@ class WorkflowStore:
             node_cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_nodes)").fetchall()}
             if "input_hash" not in node_cols:
                 conn.execute("ALTER TABLE workflow_nodes ADD COLUMN input_hash TEXT")
+            if "gate_detail_hash" not in node_cols:
+                conn.execute("ALTER TABLE workflow_nodes ADD COLUMN gate_detail_hash TEXT")
+            if "gate_deadline_at" not in node_cols:
+                conn.execute("ALTER TABLE workflow_nodes ADD COLUMN gate_deadline_at REAL")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
@@ -1162,62 +1171,339 @@ class WorkflowStore:
         owner_pid: int | None,
         *,
         clear_cancel: bool = False,
-        approve_paused: bool = False,
+        verify_pending_gates: bool = False,
+        pending_gate_guard: Callable[[dict[str, Any]], None] | None = None,
         deadline_at: float | None = None,
         script_source: str | None = None,
         script_sha256: str | None = None,
+        clear_from_step: str | None = None,
         actor: str | None = None,
     ) -> dict[str, Any]:
+        """Atomically claim a workflow run for ``owner_pid`` before resuming execution.
+
+        A live owner always blocks the claim, so two engines can never execute the
+        same run concurrently. Rejected claims write nothing: the epoch, cancel
+        state, approval nodes, events and audit rows are only touched after the
+        claim wins. Dead-owner runs and terminal runs without an owner remain
+        claimable, preserving crash recovery and intentional replay.
+
+        The run row and every pending approval/timer gate are read inside one
+        immediate write transaction, so ``pending_gate_guard`` validates exactly the
+        gate rows this claim may act on and no gate can be paused between the read
+        and the claim. The guard runs while that transaction is open and must not
+        write. Verified gates are returned in the claimed run's ``pending_gates``;
+        their nodes are not approved here, because approval belongs to the replay
+        reaching each gate. ``clear_from_step`` is applied in this same transaction
+        and refuses to invalidate any verified or still-pending gate, so a refused
+        ``--from-step`` leaves the epoch, cancel state, source and nodes untouched.
+        """
+        now = time.time()
+        for _ in range(3):
+            claimed: dict[str, Any] | None = None
+            retry_claim = False
+            with self.connection(write=True) as conn:
+                # Take manual transaction control: the default implicit BEGIN runs
+                # before the first write, which would leave the gate read outside
+                # the transaction and reopen the approval race.
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+                if row is None:
+                    raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
+                cur_epoch = int(_row_get(row, "run_epoch") or 1)
+                cur_owner = _row_get(row, "owner_pid")
+                if cur_owner is not None and _pid_alive(int(cur_owner)):
+                    raise WorkflowError(
+                        "already_running",
+                        f"Workflow '{wf_id}' is already owned by live process {cur_owner}.",
+                        EXIT_CONFLICT,
+                        hint="Wait for the current owner to finish or cancel the workflow before resuming.",
+                        retryable=True,
+                        context={
+                            "wf_id": wf_id,
+                            "owner_pid": cur_owner,
+                            "status": row["status"],
+                            "run_epoch": cur_epoch,
+                            "heartbeat_at": _row_get(row, "heartbeat_at"),
+                        },
+                    )
+                cancel_pending = (
+                    row["status"] in ("cancelling", "cancelled")
+                    or _row_get(row, "cancel_requested_at") is not None
+                )
+                pending_gates: list[dict[str, Any]] = []
+                if clear_cancel and verify_pending_gates:
+                    pending_gates = [
+                        {
+                            "node_id": str(node["node_id"]),
+                            "kind": str(node["kind"]),
+                            "step_key": _row_get(node, "step_key"),
+                            "status": str(node["status"]),
+                            "role": str(node["role"] or ""),
+                            "progress_note": _row_get(node, "progress_note"),
+                        }
+                        for node in conn.execute(
+                            """
+                            SELECT * FROM workflow_nodes
+                            WHERE wf_id = ? AND kind IN ('approval', 'timer')
+                              AND status IN ('paused', 'waiting_input')
+                            ORDER BY rowid
+                            """,
+                            (wf_id,),
+                        ).fetchall()
+                    ]
+                    if pending_gates:
+                        if pending_gate_guard is None:
+                            raise WorkflowError(
+                                "pending_gate_guard_required",
+                                (
+                                    f"Workflow '{wf_id}' has pending approval or timer gates and cannot "
+                                    "approve them without a source-identity check."
+                                ),
+                                EXIT_ERROR,
+                                context={"wf_id": wf_id, "pending_gates": pending_gates},
+                            )
+                        pending_gate_guard(
+                            {
+                                "wf_id": wf_id,
+                                "saved_script_source": _row_get(row, "script_source"),
+                                "saved_sha256": _row_get(row, "script_sha256"),
+                                "pending_gates": pending_gates,
+                            }
+                        )
+                if clear_cancel:
+                    new_epoch = cur_epoch + 1
+                    cur = conn.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET status='running', owner_pid=?, run_epoch=?, heartbeat_at=?,
+                            pause_reason=NULL, resume_at=NULL,
+                            deadline_at=COALESCE(?, deadline_at),
+                            cancel_requested_at=NULL, error_json=NULL,
+                            finished_at=NULL,
+                            script_source=COALESCE(?, script_source),
+                            script_sha256=COALESCE(?, script_sha256),
+                            updated_at=?
+                        WHERE wf_id=? AND COALESCE(run_epoch, 1)=? AND owner_pid IS ?
+                        """,
+                        (
+                            owner_pid,
+                            new_epoch,
+                            now,
+                            deadline_at,
+                            script_source,
+                            script_sha256,
+                            now,
+                            wf_id,
+                            cur_epoch,
+                            cur_owner,
+                        ),
+                    )
+                    if int(cur.rowcount or 0) != 1:
+                        retry_claim = True
+                    else:
+                        if clear_from_step:
+                            # Same transaction as the winning claim: a gate-protected
+                            # refusal rolls back the epoch bump, cancel clearing and
+                            # every other write, and a lost race clears nothing.
+                            self._clear_checkpoints_in_transaction(
+                                conn,
+                                wf_id,
+                                clear_from_step,
+                                actor=actor or "system",
+                                protected_node_ids={gate["node_id"] for gate in pending_gates},
+                            )
+                        self._append_event(
+                            conn,
+                            wf_id,
+                            "workflow.status",
+                            None,
+                            {
+                                "status": "running",
+                                "resumed": True,
+                                "run_epoch": new_epoch,
+                                "owner_pid": owner_pid,
+                                "previous_owner_pid": cur_owner,
+                                "cleared_cancel": cancel_pending,
+                                "pending_gates": [gate["node_id"] for gate in pending_gates],
+                            },
+                        )
+                        if actor is not None:
+                            self._audit(
+                                conn,
+                                actor=actor,
+                                action="workflow.resume",
+                                target_id=wf_id,
+                                detail={
+                                    "run_epoch": new_epoch,
+                                    "owner_pid": owner_pid,
+                                    "previous_owner_pid": cur_owner,
+                                    "cleared_cancel": cancel_pending,
+                                    "pending_gates": [
+                                        {"node_id": gate["node_id"], "kind": gate["kind"]}
+                                        for gate in pending_gates
+                                    ],
+                                },
+                            )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET owner_pid=?, heartbeat_at=?, updated_at=?
+                        WHERE wf_id=? AND COALESCE(run_epoch, 1)=? AND owner_pid IS ?
+                        """,
+                        (owner_pid, now, now, wf_id, cur_epoch, cur_owner),
+                    )
+                    if int(cur.rowcount or 0) != 1:
+                        retry_claim = True
+                if not retry_claim:
+                    updated = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+                    claimed = self._row_to_run(updated)
+                    claimed["pending_gates"] = pending_gates
+            if claimed is not None:
+                return claimed
+        raise WorkflowError(
+            "claim_conflict",
+            f"Workflow '{wf_id}' changed ownership while this claim was being applied.",
+            EXIT_CONFLICT,
+            hint="Retry the resume; another process claimed or released the workflow first.",
+            retryable=True,
+            context={"wf_id": wf_id},
+        )
+
+    @staticmethod
+    def _raise_gate_not_approvable(
+        wf_id: str,
+        node_id: str,
+        *,
+        status: str,
+        reason: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Fail closed when an approval write cannot prove a pending, approvable gate."""
+        raise WorkflowError(
+            "gate_not_approvable",
+            (
+                f"Workflow step '{wf_id}/{node_id}' is {status} ({reason}), not a pending approval, "
+                "so no approval can be recorded."
+            ),
+            EXIT_CONFLICT,
+            hint=(
+                "Resume the saved script snapshot so the gate is reached while it is still pending; "
+                "checkpoint invalidation never rewrites a pending gate."
+            ),
+            context={"wf_id": wf_id, "node_id": node_id, "status": status, "reason": reason, **(detail or {})},
+        )
+
+    def approve_pending_gate(
+        self,
+        wf_id: str,
+        node_id: str,
+        *,
+        expected_epoch: int,
+        actor: str,
+    ) -> dict[str, Any]:
+        """Approve one still-pending approval node when the replay actually reaches it.
+
+        The run epoch and the node are read inside the same immediate write
+        transaction that writes the approval, so a stale resume cannot approve a
+        gate owned by a newer epoch, and no caller-supplied snapshot can stand in
+        for the current node state. Only a node that is still ``paused`` or
+        ``waiting_input`` is approved (conditional update plus rowcount check). A
+        node that is already ``completed`` is returned unchanged only when its
+        committed output is the recorded approval; every other state fails closed
+        with ``gate_not_approvable`` before any event or audit row is written.
+        """
         now = time.time()
         with self.connection(write=True) as conn:
-            row = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
-            if row is None:
+            run_row = conn.execute("SELECT run_epoch FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+            if run_row is None:
                 raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
-            if clear_cancel:
-                new_epoch = int(_row_get(row, "run_epoch") or 1) + 1
-                conn.execute(
-                    """
-                    UPDATE workflow_runs
-                    SET status='running', owner_pid=?, run_epoch=?, heartbeat_at=?,
-                        pause_reason=NULL, resume_at=NULL,
-                        deadline_at=COALESCE(?, deadline_at),
-                        cancel_requested_at=NULL, error_json=NULL,
-                        finished_at=NULL,
-                        script_source=COALESCE(?, script_source),
-                        script_sha256=COALESCE(?, script_sha256),
-                        updated_at=?
-                    WHERE wf_id=?
-                    """,
-                    (owner_pid, new_epoch, now, deadline_at, script_source, script_sha256, now, wf_id),
+            cur_epoch = int(_row_get(run_row, "run_epoch") or 1)
+            if cur_epoch != int(expected_epoch):
+                raise WorkflowError(
+                    "stale_run_epoch",
+                    f"Workflow '{wf_id}' epoch {expected_epoch} superseded by epoch {cur_epoch}.",
+                    EXIT_CONFLICT,
+                    context={"wf_id": wf_id, "expected_epoch": expected_epoch, "current_epoch": cur_epoch},
                 )
-                if approve_paused:
-                    conn.execute(
-                        """
-                        UPDATE workflow_nodes
-                        SET status='completed', output_json=?, output_committed=1,
-                            finished_at=COALESCE(finished_at, ?), updated_at=?
-                        WHERE wf_id=? AND kind='approval' AND status IN ('paused', 'waiting_input')
-                        """,
-                        (_json_dumps({"approved": True}), now, now, wf_id),
-                    )
-                self._append_event(
-                    conn, wf_id, "workflow.status", None, {"status": "running", "resumed": True, "run_epoch": new_epoch}
+            row = conn.execute(
+                "SELECT * FROM workflow_nodes WHERE wf_id = ? AND node_id = ?",
+                (wf_id, node_id),
+            ).fetchone()
+            if row is None:
+                raise WorkflowError("not_found", f"Workflow step '{wf_id}/{node_id}' not found.", EXIT_NOT_FOUND)
+            if str(row["kind"]) != "approval":
+                raise WorkflowError(
+                    "gate_kind_mismatch",
+                    f"Workflow step '{wf_id}/{node_id}' is a {row['kind']} gate, not an approval.",
+                    EXIT_CONFLICT,
+                    context={"wf_id": wf_id, "node_id": node_id, "kind": row["kind"]},
                 )
-                if actor is not None:
-                    self._audit(
-                        conn,
-                        actor=actor,
-                        action="workflow.resume",
-                        target_id=wf_id,
-                        detail={"run_epoch": new_epoch},
-                    )
-            else:
-                conn.execute(
-                    "UPDATE workflow_runs SET owner_pid=?, heartbeat_at=?, updated_at=? WHERE wf_id=?",
-                    (owner_pid, now, now, wf_id),
+            status = str(row["status"])
+            if status == "completed":
+                output = _json_loads(_row_get(row, "output_json"), None)
+                if bool(row["output_committed"]) and isinstance(output, dict) and output.get("approved") is True:
+                    return self._row_to_node(row)
+                self._raise_gate_not_approvable(
+                    wf_id,
+                    node_id,
+                    status=status,
+                    reason="completed_without_committed_approval",
                 )
-            updated = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
-        return self._row_to_run(updated)
+            if status not in ("paused", "waiting_input"):
+                self._raise_gate_not_approvable(wf_id, node_id, status=status, reason="not_pending")
+            cur = conn.execute(
+                """
+                UPDATE workflow_nodes
+                SET status='completed', output_json=?, output_committed=1,
+                    finished_at=COALESCE(finished_at, ?), updated_at=?
+                WHERE wf_id=? AND node_id=? AND status IN ('paused', 'waiting_input')
+                """,
+                (_json_dumps({"approved": True}), now, now, wf_id, node_id),
+            )
+            if int(cur.rowcount or 0) != 1:
+                self._raise_gate_not_approvable(wf_id, node_id, status=status, reason="state_changed")
+            self._append_event(
+                conn,
+                wf_id,
+                "workflow.approval_approved",
+                node_id,
+                {"step_key": _row_get(row, "step_key"), "approved_at": now, "source": "resume_replay"},
+            )
+            self._audit(
+                conn,
+                actor=actor,
+                action="workflow.approve_gate",
+                target_id=f"{wf_id}/{node_id}",
+                detail={"step_key": _row_get(row, "step_key"), "source": "resume_replay", "run_epoch": cur_epoch},
+            )
+            saved = conn.execute(
+                "SELECT * FROM workflow_nodes WHERE wf_id = ? AND node_id = ?",
+                (wf_id, node_id),
+            ).fetchone()
+        return self._row_to_node(saved)
+
+    def live_owner(self, wf_id: str) -> dict[str, Any] | None:
+        """Return live owner details without mutating state (RPC/CLI preflight)."""
+        if not self.exists():
+            return None
+        try:
+            with self.connection() as conn:
+                row = conn.execute("SELECT * FROM workflow_runs WHERE wf_id = ?", (wf_id,)).fetchone()
+        except (WorkflowError, sqlite3.Error):
+            return None
+        if row is None:
+            return None
+        owner_pid = _row_get(row, "owner_pid")
+        if owner_pid is None or not _pid_alive(int(owner_pid)):
+            return None
+        return {
+            "owner_pid": owner_pid,
+            "status": row["status"],
+            "run_epoch": int(_row_get(row, "run_epoch") or 1),
+            "heartbeat_at": _row_get(row, "heartbeat_at"),
+        }
 
     def touch_heartbeat(self, wf_id: str, *, expected_epoch: int | None = None) -> bool:
         """Update ``heartbeat_at`` for an active run, fenced by ``expected_epoch``."""
@@ -1638,6 +1924,9 @@ class WorkflowStore:
         finished_at: float | None = None,
         duration_ms: int | None = None,
         expected_epoch: int | None = None,
+        key_origin: str | None = None,
+        gate_detail_hash: str | None = None,
+        gate_deadline_at: float | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         with self.connection(write=True) as conn:
@@ -1673,8 +1962,9 @@ class WorkflowStore:
                         (wf_id, node_id, step_key, input_hash, parent_id, node_type, kind, role, status,
                          requested_json, resolved_json, observed_json, schema_json, output_json,
                          output_committed, session_ref, keepalive_name, worktree_path, attempt,
-                         progress_note, error_json, started_at, finished_at, duration_ms, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         progress_note, gate_detail_hash, gate_deadline_at, error_json, started_at, finished_at,
+                         duration_ms, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         wf_id,
@@ -1697,6 +1987,8 @@ class WorkflowStore:
                         worktree_path,
                         attempt or 0,
                         progress_note,
+                        gate_detail_hash,
+                        gate_deadline_at,
                         None if error is ... or error is None else _json_dumps(error),
                         started_at,
                         finished_at,
@@ -1724,6 +2016,8 @@ class WorkflowStore:
                         worktree_path = COALESCE(?, worktree_path),
                         attempt = COALESCE(?, attempt),
                         progress_note = COALESCE(?, progress_note),
+                        gate_detail_hash = COALESCE(?, gate_detail_hash),
+                        gate_deadline_at = COALESCE(?, gate_deadline_at),
                         error_json = ?,
                         started_at = COALESCE(?, started_at),
                         finished_at = COALESCE(?, finished_at),
@@ -1748,6 +2042,8 @@ class WorkflowStore:
                         worktree_path,
                         attempt,
                         progress_note,
+                        gate_detail_hash,
+                        gate_deadline_at,
                         existing["error_json"] if error is ... else (_json_dumps(error) if error is not None else None),
                         started_at,
                         finished_at,
@@ -1773,6 +2069,12 @@ class WorkflowStore:
                 node_id,
                 {"node_type": node_type, "kind": kind, "role": role or node_id, "status": status},
             )
+            if existing is None and key_origin is not None and step_key:
+                # Record who chose the key so an explicit ``approval:<n>`` cannot be
+                # mistaken later for a pre-change implicit gate.
+                self._append_event(
+                    conn, wf_id, "node.gate_key", node_id, {"key": step_key, "origin": key_origin}
+                )
             saved = conn.execute(
                 "SELECT * FROM workflow_nodes WHERE wf_id = ? AND node_id = ?",
                 (wf_id, node_id),
@@ -1799,6 +2101,207 @@ class WorkflowStore:
         if row is None:
             raise WorkflowError("not_found", f"Workflow step '{wf_id}/{node_id}' not found.", EXIT_NOT_FOUND)
         return self._row_to_node(row)
+
+    def find_step_node_id(self, wf_id: str, step_key: str) -> str | None:
+        """Return the persisted node id for ``step_key`` so retries keep stable identity."""
+        if not self.exists():
+            return None
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT node_id FROM workflow_nodes
+                WHERE wf_id = ? AND step_key = ?
+                ORDER BY updated_at DESC, node_id DESC LIMIT 1
+                """,
+                (wf_id, step_key),
+            ).fetchone()
+        return str(row["node_id"]) if row is not None else None
+
+    def load_replay_state(self, wf_id: str) -> dict[str, Any]:
+        """Read the historical node index used to allocate replay-safe node ids."""
+        empty = {"max_node_seq": 0, "structural_nodes": []}
+        if not self.exists():
+            return empty
+        with self.connection() as conn:
+            rows = conn.execute("SELECT node_id FROM workflow_nodes WHERE wf_id = ?", (wf_id,)).fetchall()
+            structural_rows = conn.execute(
+                """
+                SELECT node_id, node_type, role FROM workflow_nodes
+                WHERE wf_id = ? AND node_type IN ('phase', 'group')
+                ORDER BY COALESCE(started_at, updated_at) ASC, node_id ASC
+                """,
+                (wf_id,),
+            ).fetchall()
+        max_seq = 0
+        for row in rows:
+            suffix = str(row["node_id"]).rsplit("-", 1)[-1]
+            if suffix.isdigit():
+                max_seq = max(max_seq, int(suffix))
+        return {
+            "max_node_seq": max_seq,
+            "structural_nodes": [
+                {"node_id": str(r["node_id"]), "node_type": str(r["node_type"]), "role": str(r["role"] or "")}
+                for r in structural_rows
+            ],
+        }
+
+    def load_gate_identity(self, wf_id: str) -> dict[str, Any]:
+        """Return persisted gates classified for replay-identity adoption.
+
+        Before deterministic keys an implicit gate key was ``approval:<step_counter +
+        1>`` / ``sleep:<step_counter + 1>`` and the node allocated right after used
+        that same counter, so the key suffix always equals the node's own numeric ID
+        suffix. Only nodes satisfying that invariant and carrying no recorded key
+        origin are pre-change implicit gates; a gate created with an explicit user
+        key, including one shaped like ``approval:<n>``, records ``node.gate_key``
+        with that origin and is never an adoption candidate. Deterministic gates
+        carry their ``auto:<n>`` invocation index plus the original key recorded by
+        their ``node.key_migrated`` event, which separates a migrated pre-change gate
+        from a newly created gate of the same content.
+        """
+        key_prefix = {"approval": "approval", "timer": "sleep"}
+        identity: dict[str, Any] = {
+            "legacy": {kind: [] for kind in key_prefix},
+            "deterministic": {kind: [] for kind in key_prefix},
+            "migration_origins": {},
+            "key_origins": {},
+        }
+        if not self.exists():
+            return identity
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workflow_nodes WHERE wf_id = ? AND kind IN ('approval', 'timer')",
+                (wf_id,),
+            ).fetchall()
+            migrations = conn.execute(
+                "SELECT node_id, payload_json FROM workflow_events "
+                "WHERE wf_id = ? AND kind = 'node.key_migrated'",
+                (wf_id,),
+            ).fetchall()
+            key_origins = conn.execute(
+                "SELECT node_id, payload_json FROM workflow_events "
+                "WHERE wf_id = ? AND kind = 'node.gate_key'",
+                (wf_id,),
+            ).fetchall()
+        for row in migrations:
+            origin = _json_loads(row["payload_json"], {}).get("from")
+            if origin:
+                identity["migration_origins"][str(row["node_id"])] = str(origin)
+        for row in key_origins:
+            origin = _json_loads(row["payload_json"], {}).get("origin")
+            if origin:
+                identity["key_origins"][str(row["node_id"])] = str(origin)
+        legacy: dict[str, list[tuple[int, dict[str, Any]]]] = {kind: [] for kind in key_prefix}
+        for row in rows:
+            kind = str(row["kind"])
+            prefix = key_prefix.get(kind)
+            step_key = _row_get(row, "step_key")
+            suffix = str(row["node_id"]).rsplit("-", 1)[-1]
+            if prefix is None or not step_key or not suffix.isdigit():
+                continue
+            key = str(step_key)
+            if identity["key_origins"].get(str(row["node_id"])) in ("explicit", "auto"):
+                # Chosen by the workflow author or by the occurrence counter, not by
+                # the pre-change step counter: never adoptable by another gate.
+                continue
+            if key == f"{prefix}:{int(suffix)}":
+                legacy[kind].append((int(suffix), self._row_to_node(row)))
+                continue
+            auto_prefix = f"{prefix}:auto:"
+            if key.startswith(auto_prefix) and key[len(auto_prefix) :].isdigit():
+                node = self._row_to_node(row)
+                identity["deterministic"][kind].append(
+                    {
+                        "node_id": node["node_id"],
+                        "index": int(key[len(auto_prefix) :]),
+                        "origin": identity["migration_origins"].get(node["node_id"]),
+                        "role": node["role"],
+                        "progress_note": node["progress_note"],
+                        "gate_detail_hash": node["gate_detail_hash"],
+                        "gate_deadline_at": node["gate_deadline_at"],
+                        "status": node["status"],
+                        "step_key": key,
+                    }
+                )
+        for kind, items in legacy.items():
+            identity["legacy"][kind] = [node for _, node in sorted(items, key=lambda item: item[0])]
+        for kind in identity["deterministic"]:
+            identity["deterministic"][kind].sort(key=lambda item: item["index"])
+        return identity
+
+    def adopt_legacy_gate_key(
+        self,
+        wf_id: str,
+        node_id: str,
+        *,
+        legacy_key: str,
+        step_key: str,
+        actor: str,
+    ) -> dict[str, Any]:
+        """Migrate a pre-change implicit gate key, preserving the node and its checkpoint.
+
+        Only the key changes: node ID, status, output and timestamps stay intact so
+        an approval granted before the key scheme changed is not discarded and the
+        gate is not executed twice. The write fails if the node already carries a
+        different key or if another node owns the target key.
+        """
+        now = time.time()
+        with self.connection(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM workflow_nodes WHERE wf_id = ? AND node_id = ?",
+                (wf_id, node_id),
+            ).fetchone()
+            if row is None:
+                raise WorkflowError(
+                    "not_found", f"Workflow step '{wf_id}/{node_id}' not found.", EXIT_NOT_FOUND
+                )
+            if _row_get(row, "step_key") != legacy_key:
+                raise WorkflowError(
+                    "gate_key_changed",
+                    (
+                        f"Workflow step '{wf_id}/{node_id}' no longer carries legacy gate key "
+                        f"'{legacy_key}'."
+                    ),
+                    EXIT_CONFLICT,
+                    context={"wf_id": wf_id, "node_id": node_id, "current_key": _row_get(row, "step_key")},
+                )
+            conflict = conn.execute(
+                "SELECT node_id FROM workflow_nodes WHERE wf_id = ? AND step_key = ? AND node_id != ?",
+                (wf_id, step_key, node_id),
+            ).fetchone()
+            if conflict is not None:
+                raise WorkflowError(
+                    "gate_key_conflict",
+                    (
+                        f"Workflow '{wf_id}' already has step key '{step_key}' on node "
+                        f"'{conflict['node_id']}'."
+                    ),
+                    EXIT_CONFLICT,
+                    context={"wf_id": wf_id, "node_id": node_id, "step_key": step_key},
+                )
+            conn.execute(
+                "UPDATE workflow_nodes SET step_key = ?, updated_at = ? WHERE wf_id = ? AND node_id = ?",
+                (step_key, now, wf_id, node_id),
+            )
+            self._append_event(
+                conn,
+                wf_id,
+                "node.key_migrated",
+                node_id,
+                {"from": legacy_key, "to": step_key, "kind": str(row["kind"])},
+            )
+            self._audit(
+                conn,
+                actor=actor,
+                action="workflow.migrate_gate_key",
+                target_id=f"{wf_id}/{node_id}",
+                detail={"from": legacy_key, "to": step_key, "kind": str(row["kind"])},
+            )
+            saved = conn.execute(
+                "SELECT * FROM workflow_nodes WHERE wf_id = ? AND node_id = ?",
+                (wf_id, node_id),
+            ).fetchone()
+        return self._row_to_node(saved)
 
     def find_completed_checkpoint(self, wf_id: str, step_key: str) -> dict[str, Any] | None:
         if not self.exists():
@@ -1842,8 +2345,125 @@ class WorkflowStore:
             return None
         return node
 
+    def list_pending_gate_ids(self, wf_id: str, kind: str) -> list[str]:
+        """Return pending gate node IDs of ``kind`` in recorded order (replay preflight)."""
+        if not self.exists():
+            return []
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT node_id FROM workflow_nodes
+                WHERE wf_id = ? AND kind = ? AND status IN ('paused', 'waiting_input')
+                ORDER BY rowid ASC
+                """,
+                (wf_id, kind),
+            ).fetchall()
+        return [str(row["node_id"]) for row in rows]
+
+    @staticmethod
+    def _pending_gate_node_ids(conn: sqlite3.Connection, wf_id: str) -> set[str]:
+        rows = conn.execute(
+            """
+            SELECT node_id FROM workflow_nodes
+            WHERE wf_id = ? AND kind IN ('approval', 'timer') AND status IN ('paused', 'waiting_input')
+            """,
+            (wf_id,),
+        ).fetchall()
+        return {str(row["node_id"]) for row in rows}
+
+    def _clear_checkpoints_in_transaction(
+        self,
+        conn: sqlite3.Connection,
+        wf_id: str,
+        step_key: str,
+        *,
+        actor: str,
+        protected_node_ids: Collection[str] = (),
+    ) -> list[str]:
+        """Reset the anchored step and everything started at or after it in one transaction.
+
+        Pending approval/timer gates are never checkpoint-invalidated: the caller's
+        verified gate IDs and every row still ``paused``/``waiting_input`` are
+        protected, and the refusal happens before the first node write so no
+        earlier checkpoint or downstream node changes. The same transaction is
+        reused by the ownership claim, so a refused ``--from-step`` also rolls back
+        the claim itself.
+        """
+        anchor = conn.execute(
+            """
+            SELECT node_id, started_at, updated_at FROM workflow_nodes
+            WHERE wf_id = ? AND step_key = ?
+            ORDER BY COALESCE(started_at, updated_at) DESC LIMIT 1
+            """,
+            (wf_id, step_key),
+        ).fetchone()
+        if anchor is None:
+            raise WorkflowError(
+                "not_found",
+                f"Step key '{step_key}' not found in workflow '{wf_id}'.",
+                EXIT_NOT_FOUND,
+            )
+        cutoff = anchor["started_at"] if anchor["started_at"] is not None else anchor["updated_at"]
+        rows = conn.execute(
+            """
+            SELECT node_id, step_key FROM workflow_nodes
+            WHERE wf_id = ? AND node_type = 'step'
+              AND (step_key = ? OR COALESCE(started_at, updated_at) >= ?)
+            """,
+            (wf_id, step_key, cutoff),
+        ).fetchall()
+        protected = set(protected_node_ids) | self._pending_gate_node_ids(conn, wf_id)
+        blocked = [row for row in rows if str(row["node_id"]) in protected]
+        if blocked:
+            details = ", ".join(f"{row['node_id']} ({row['step_key']})" for row in blocked)
+            raise WorkflowError(
+                "pending_gate_protected",
+                (
+                    f"Workflow '{wf_id}' cannot invalidate checkpoints from '{step_key}' because pending "
+                    f"gate {details} is still waiting for its own decision or schedule."
+                ),
+                EXIT_CONFLICT,
+                hint=(
+                    "Approve or let the pending gate resolve first, then resume; checkpoint invalidation "
+                    "never rewrites a verified pending gate."
+                ),
+                context={
+                    "wf_id": wf_id,
+                    "from_step": step_key,
+                    "protected_gates": [
+                        {"node_id": str(row["node_id"]), "step_key": row["step_key"]} for row in blocked
+                    ],
+                },
+            )
+        cleared: list[str] = []
+        for row in rows:
+            conn.execute(
+                """
+                UPDATE workflow_nodes
+                SET status = 'queued', input_hash = NULL, output_json = NULL, output_committed = 0,
+                    error_json = NULL, finished_at = NULL, duration_ms = NULL, updated_at = ?
+                WHERE wf_id = ? AND node_id = ?
+                """,
+                (time.time(), wf_id, row["node_id"]),
+            )
+            cleared.append(row["step_key"] or row["node_id"])
+        self._audit(
+            conn,
+            actor=actor,
+            action="workflow.clear_checkpoints",
+            target_id=wf_id,
+            detail={"from_step": step_key, "cleared": cleared},
+        )
+        return cleared
+
     def clear_checkpoints_from(
-        self, wf_id: str, step_key: str, *, actor: str, ignore_missing: bool = False
+        self,
+        wf_id: str,
+        step_key: str,
+        *,
+        actor: str,
+        ignore_missing: bool = False,
+        protected_node_ids: Collection[str] = (),
     ) -> list[str]:
         """Reset ``step_key`` and all nodes started at or after it so resume re-executes them."""
         if not self.exists():
@@ -1851,51 +2471,18 @@ class WorkflowStore:
                 return []
             raise WorkflowError("not_found", f"Workflow '{wf_id}' not found.", EXIT_NOT_FOUND)
         with self.connection(write=True) as conn:
-            anchor = conn.execute(
-                """
-                SELECT node_id, started_at, updated_at FROM workflow_nodes
-                WHERE wf_id = ? AND step_key = ?
-                ORDER BY COALESCE(started_at, updated_at) DESC LIMIT 1
-                """,
-                (wf_id, step_key),
-            ).fetchone()
-            if anchor is None:
-                if ignore_missing:
+            try:
+                return self._clear_checkpoints_in_transaction(
+                    conn,
+                    wf_id,
+                    step_key,
+                    actor=actor,
+                    protected_node_ids=protected_node_ids,
+                )
+            except WorkflowError as exc:
+                if ignore_missing and exc.code == "not_found":
                     return []
-                raise WorkflowError(
-                    "not_found",
-                    f"Step key '{step_key}' not found in workflow '{wf_id}'.",
-                    EXIT_NOT_FOUND,
-                )
-            cutoff = anchor["started_at"] if anchor["started_at"] is not None else anchor["updated_at"]
-            rows = conn.execute(
-                """
-                SELECT node_id, step_key FROM workflow_nodes
-                WHERE wf_id = ? AND node_type = 'step'
-                  AND (step_key = ? OR COALESCE(started_at, updated_at) >= ?)
-                """,
-                (wf_id, step_key, cutoff),
-            ).fetchall()
-            cleared: list[str] = []
-            for row in rows:
-                conn.execute(
-                    """
-                    UPDATE workflow_nodes
-                    SET status = 'queued', input_hash = NULL, output_json = NULL, output_committed = 0,
-                        error_json = NULL, finished_at = NULL, duration_ms = NULL, updated_at = ?
-                    WHERE wf_id = ? AND node_id = ?
-                    """,
-                    (time.time(), wf_id, row["node_id"]),
-                )
-                cleared.append(row["step_key"] or row["node_id"])
-            self._audit(
-                conn,
-                actor=actor,
-                action="workflow.clear_checkpoints",
-                target_id=wf_id,
-                detail={"from_step": step_key, "cleared": cleared},
-            )
-        return cleared
+                raise
 
     def commit_step_output(
         self,
@@ -2375,6 +2962,8 @@ class WorkflowStore:
             "worktree_path": row["worktree_path"],
             "attempt": row["attempt"],
             "progress_note": row["progress_note"],
+            "gate_detail_hash": _row_get(row, "gate_detail_hash"),
+            "gate_deadline_at": _row_get(row, "gate_deadline_at"),
             "error": _json_loads(row["error_json"], None),
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],

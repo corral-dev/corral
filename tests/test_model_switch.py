@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
+from corral.models import LaunchPlan
 from corral.remote import model_switch
 from corral.remote.sessions import ActionError, SessionHub
 
@@ -285,6 +289,164 @@ class ModelSwitchTests(unittest.TestCase):
             with self.assertRaises(ActionError) as exc_info:
                 hub.set_session_model("codex:s-2", model="gpt-6.2-sol")
         self.assertEqual(exc_info.exception.code, "unavailable")
+
+
+class _CodexRuntime:
+    id = "codex"
+    display_name = "Codex"
+
+    @staticmethod
+    def build_resume_plan(session: dict) -> LaunchPlan:
+        return LaunchPlan(("codex", "resume", str(session.get("id") or "")), str(session.get("cwd") or ""))
+
+
+class SetSessionModelTruthfulnessTests(unittest.TestCase):
+    """Success and the recorded override mean the switch really was applied."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
+        env = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.tmp_path / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
+        model_switch.clear_catalog_cache()
+        with model_switch._override_lock:
+            model_switch._switch_overrides.clear()
+        self.addCleanup(model_switch.clear_catalog_cache)
+        self.addCleanup(self._clear_overrides)
+
+    @staticmethod
+    def _clear_overrides() -> None:
+        with model_switch._override_lock:
+            model_switch._switch_overrides.clear()
+
+    def _session(self, *, name: str = "") -> dict:
+        sid = "s-switch"
+        path = self.tmp_path / f"{sid}.jsonl"
+        path.write_text("{}\n", encoding="utf-8")
+        return {
+            "source": "codex",
+            "id": sid,
+            "path": str(path),
+            "cwd": str(self.tmp_path),
+            "keepalive_name": name,
+            "attention_kind": "idle",
+        }
+
+    @staticmethod
+    def _hub(session: dict, *, stored: dict | None = None) -> SessionHub:
+        hub = SessionHub.__new__(SessionHub)
+        hub._lock = threading.RLock()
+        hub._restart_locks = {}
+        hub._default_osc_report = None
+        hub.store = mock.Mock()
+        hub.store.find_session.side_effect = lambda _key: stored if stored is not None else session
+        hub.store.get_title.return_value = ""
+        hub.require_session = mock.Mock(return_value=session)
+        hub._runtime_of = mock.Mock(return_value=_CodexRuntime())
+        hub._layout = mock.Mock(return_value=None)
+        hub.session_payload = mock.Mock(return_value={"key": "codex:s-switch"})
+        hub._adopt_foreign_host = mock.Mock(return_value=None)
+        hub.registry = mock.Mock()
+        hub.registry.build_launch_plan.return_value = LaunchPlan(
+            ("codex", "resume", "s-switch"), str(session.get("cwd") or "")
+        )
+        return hub
+
+    @staticmethod
+    def _isolation(
+        stack: contextlib.ExitStack,
+        *,
+        liveness=None,
+        host=None,
+    ) -> tuple[mock.Mock, mock.Mock, mock.Mock]:
+        """Real switch flow, isolated from catalog probes, tmux and the clock."""
+        stack.enter_context(
+            patch("corral.remote.composer_completions.resolve_session_model", return_value=(None, None))
+        )
+        stack.enter_context(patch("corral.remote.model_switch._get_catalog", return_value=[]))
+        host_session = stack.enter_context(patch("corral.remote.sessions.embed.host_session"))
+        if host is not None:
+            host_session.side_effect = host
+        pane_liveness = stack.enter_context(patch("corral.remote.sessions.embed.pane_liveness"))
+        pane_liveness.side_effect = liveness or (lambda _name: "dead")
+        stack.enter_context(patch("corral.remote.sessions.embed.pane_size", return_value=None))
+        stack.enter_context(patch("corral.remote.sessions.embed.close_channel"))
+        stack.enter_context(patch("corral.remote.sessions.embed.forget_alive"))
+        stack.enter_context(patch("corral.remote.sessions.embed.is_alive", return_value=False))
+        kill = stack.enter_context(patch("corral.remote.sessions.keepalive.kill"))
+        stack.enter_context(patch("corral.remote.sessions._raise_if_failed_at_start"))
+        stack.enter_context(patch("corral.remote.sessions.time.sleep"))
+        return host_session, pane_liveness, kill
+
+    def test_adopted_foreign_pane_is_not_reported_as_an_applied_switch(self) -> None:
+        session = self._session()
+        hub = self._hub(session)
+        hub._adopt_foreign_host.return_value = "corral-codex-s-switch"
+        with contextlib.ExitStack() as stack:
+            host_session, _liveness, kill = self._isolation(stack)
+            with self.assertRaises(ActionError) as raised:
+                hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+
+        self.assertEqual(raised.exception.code, "unavailable")
+        self.assertIn("not applied", raised.exception.message)
+        self.assertIsNone(model_switch.get_switch_override(session))
+        host_session.assert_not_called()
+        kill.assert_not_called()
+
+    def test_pane_that_became_live_during_resume_is_a_retryable_failure(self) -> None:
+        session = self._session()
+        live = dict(session, keepalive_name="corral-codex-s-switch")
+        hub = self._hub(session)
+        hub.require_session = mock.Mock(side_effect=[session, live])
+        with contextlib.ExitStack() as stack:
+            host_session, _liveness, kill = self._isolation(stack, liveness=lambda _name: "alive")
+            with self.assertRaises(ActionError) as raised:
+                hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+
+        self.assertEqual(raised.exception.code, "unavailable")
+        self.assertIn("not applied", raised.exception.message)
+        self.assertIsNone(model_switch.get_switch_override(session))
+        host_session.assert_not_called()
+        kill.assert_not_called()
+
+    def test_restart_that_lost_its_binding_resumes_with_the_switch_argv(self) -> None:
+        session = self._session(name="old-pane")
+        stored = dict(session, keepalive_name="")
+        hub = self._hub(session, stored=stored)
+        hub.require_session = mock.Mock(side_effect=[session, stored])
+        hosted: list[LaunchPlan] = []
+
+        def liveness(name: str) -> str:
+            return "alive" if name == "old-pane" else "dead"
+
+        with contextlib.ExitStack() as stack:
+            _host, _liveness, _kill = self._isolation(
+                stack,
+                liveness=liveness,
+                host=lambda plan, *a, **k: hosted.append(plan) or "corral-codex-s-switch",
+            )
+            result = hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(hosted), 1)
+        self.assertIn("-m", hosted[0].argv)
+        self.assertIn("gpt-6.2-sol", hosted[0].argv)
+        self.assertEqual(model_switch.get_switch_override(session), ("gpt-6.2-sol", None))
+
+    def test_restart_never_reuses_a_live_ident_pane_for_a_switch(self) -> None:
+        session = self._session(name="old-pane")
+        hub = self._hub(session, stored=session)
+        with contextlib.ExitStack() as stack:
+            host_session, _liveness, _kill = self._isolation(stack, liveness=lambda _name: "alive")
+            with self.assertRaises(ActionError) as raised:
+                hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+
+        self.assertEqual(raised.exception.code, "unavailable")
+        self.assertIn("not applied", raised.exception.message)
+        host_session.assert_not_called()
+        self.assertIsNone(model_switch.get_switch_override(session))
 
 
 if __name__ == "__main__":

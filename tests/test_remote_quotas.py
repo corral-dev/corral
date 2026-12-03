@@ -313,6 +313,150 @@ class QuotaHubAndServiceTests(unittest.TestCase):
         finally:
             hub.stop()
 
+    def test_suspend_and_resume_keep_watchers_and_push_without_rewatch(self) -> None:
+        calls: list[bool] = []
+        pushed = threading.Event()
+
+        def fetcher(refresh: bool) -> dict:
+            calls.append(refresh)
+            return {"available": True, "snapshot": _sample_snapshot(41), "fetched_at": time.time()}
+
+        hub = QuotaHub(
+            fetcher=fetcher,
+            on_event=lambda _channel, _payload: pushed.set(),
+            poll_interval=0.05,
+            fast_ttl=0.0,
+            refresh_cooldown=0.0,
+        )
+        try:
+            hub.watch_subscribe()
+            thread = hub._poll_thread
+            self.assertIsNotNone(thread)
+            self.assertTrue(thread.is_alive())
+
+            hub.suspend()
+            self.assertEqual(hub._watchers, 1)
+            time.sleep(0.12)
+            before = len(calls)
+            time.sleep(0.15)
+            self.assertEqual(len(calls), before, "suspended polling must not run")
+
+            pushed.clear()
+            self.assertTrue(hub.resume())
+            self.assertFalse(hub._suspended)
+            self.assertIs(hub._poll_thread, thread, "the parked poll thread is reused")
+            self.assertTrue(pushed.wait(timeout=2.0), "resume pushes a fresh snapshot")
+            self.assertTrue(calls[-1])
+            self.assertFalse(hub.resume(), "resume is idempotent")
+        finally:
+            hub.stop()
+        self.assertFalse(thread.is_alive())
+
+    def test_resume_during_an_inflight_refresh_still_pushes_a_fresh_run(self) -> None:
+        calls: list[bool] = []
+        pushes: list[dict] = []
+        started = threading.Event()
+        release_first = threading.Event()
+        release_second = threading.Event()
+
+        def fetcher(refresh: bool) -> dict:
+            calls.append(refresh)
+            if refresh and len(calls) >= 1:
+                if not started.is_set():
+                    started.set()
+                    release_first.wait(timeout=2.0)
+                else:
+                    release_second.wait(timeout=2.0)
+            return {"available": True, "snapshot": _sample_snapshot(63), "fetched_at": time.time()}
+
+        hub = QuotaHub(
+            fetcher=fetcher,
+            on_event=lambda _channel, payload: pushes.append(payload),
+            poll_interval=0.05,
+            fast_ttl=0.0,
+            refresh_cooldown=0.0,
+        )
+        try:
+            hub.watch_subscribe()
+            hub.trigger_background_refresh(prev_payload=None)
+            self.assertTrue(started.wait(timeout=2.0))
+            hub.suspend()
+            self.assertTrue(hub.resume(), "re-enable while the refresh is in flight")
+            release_first.set()
+            deadline = time.monotonic() + 2.0
+            while calls.count(True) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(calls.count(True), 2, "the deferred refresh runs")
+            release_second.set()
+            deadline = time.monotonic() + 2.0
+            while not pushes and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pushes)
+        finally:
+            release_first.set()
+            release_second.set()
+            hub.stop()
+
+    def test_capability_toggle_cycle_keeps_quota_subscriptions(self) -> None:
+        calls: list[bool] = []
+
+        def fetcher(refresh: bool) -> dict:
+            calls.append(refresh)
+            return {"available": True, "snapshot": _sample_snapshot(52), "fetched_at": time.time()}
+
+        service = RemoteService(_MinimalHub())  # type: ignore[arg-type]
+        service.quotas._fetcher = fetcher
+        service.quotas._poll_interval = 0.05
+        events: list[dict] = []
+        conn = Connection("pk-quota-toggle", events.append)
+        conn.paired = True
+        conn.access = "readonly"
+        capabilities = {"subswap": {"version": "1", "namespaces": ["subswap"]}}
+        try:
+            with (
+                mock.patch.object(service, "is_known_device", return_value=True),
+                mock.patch.object(service, "device_access", return_value="readonly"),
+                mock.patch.object(service, "_remote_plugin_capabilities", side_effect=lambda: capabilities),
+            ):
+                watched = _send_and_collect(service, conn, protocol.M_QUOTAS_WATCH, {})
+                self.assertTrue(watched["ok"], watched)
+                self.assertEqual(service.quotas._watchers, 1)
+                thread = service.quotas._poll_thread
+                self.assertIsNotNone(thread)
+                self.assertTrue(thread.is_alive())
+
+                service._broadcast_plugin_capabilities({})
+                self.assertTrue(service.quotas._suspended)
+                self.assertEqual(service.quotas._watchers, 1)
+                self.assertIn(protocol.CH_QUOTAS, service._subscribers)
+                time.sleep(0.1)  # let any in-flight fetch started before the pause finish
+                before = len(calls)
+                time.sleep(0.16)
+                self.assertEqual(len(calls), before, "disabled subswap pauses polling")
+
+                events.clear()
+                service._broadcast_plugin_capabilities(capabilities)
+                self.assertFalse(service.quotas._suspended)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if any(
+                        item.get("t") == "evt" and item.get("c") == protocol.CH_QUOTAS
+                        for item in events
+                    ):
+                        break
+                    time.sleep(0.02)
+                pushed = [
+                    item for item in events
+                    if item.get("t") == "evt" and item.get("c") == protocol.CH_QUOTAS
+                ]
+                self.assertTrue(pushed, "re-enabling pushes a snapshot without a re-watch")
+                self.assertTrue(pushed[-1]["d"]["available"])
+                self.assertEqual(service.quotas._watchers, 1)
+                self.assertIs(service.quotas._poll_thread, thread, "no extra poll thread")
+        finally:
+            service.stop()
+        self.assertFalse(thread.is_alive())
+
     def test_watch_returns_fast_snapshot_immediately_and_pushes_background_refresh(self) -> None:
         pushed: list[dict] = []
         pushed_evt = threading.Event()

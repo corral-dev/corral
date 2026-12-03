@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -30,8 +32,9 @@ def _write_dummy_plugin(
     describe_commands: list[dict] | None = None,
     hide_prefixes: list[str] | None = None,
     remote_namespaces: list[str] | None = None,
+    dir_name: str | None = None,
 ) -> Path:
-    pdir = root / name
+    pdir = root / (dir_name or name)
     pdir.mkdir(parents=True, exist_ok=True)
     ep = pdir / entrypoint_rel
     ep.parent.mkdir(parents=True, exist_ok=True)
@@ -824,6 +827,519 @@ class DelegatedSkillSyncTests(unittest.TestCase):
         self.assertNotIn("a2a", by_name2)
         self.assertFalse(by_name2["subswap"]["enabled"])
         self.assertTrue(by_name2["workflow"]["enabled"])
+
+
+class PluginLifecycleSafetyTests(unittest.TestCase):
+    """Name containment and index coherence for lifecycle operations."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.xdg = self.base / "xdg"
+        self.root = self.xdg / "corral" / "plugins"
+        self.src = self.base / "src"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": str(self.xdg),
+                "XDG_CACHE_HOME": str(self.base / "cache"),
+                "XDG_STATE_HOME": str(self.base / "state"),
+                "CORRAL_SKILL_SYNC_BACKEND": "none",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _install(self, name: str, commands: list[str]) -> None:
+        source = _write_dummy_plugin(self.src, name=name, commands=commands)
+        plugins.install_plugin(str(source), sync_skills=False, root=self.root)
+
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.update(
+            {
+                "XDG_CONFIG_HOME": str(self.xdg),
+                "XDG_CACHE_HOME": str(self.base / "cache"),
+                "XDG_STATE_HOME": str(self.base / "state"),
+                "CORRAL_SKILL_SYNC_BACKEND": "none",
+                "CORRAL_PLUGIN_NO_EXEC": "1",
+            }
+        )
+        src_dir = str(Path(__file__).resolve().parent.parent / "src")
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        return subprocess.run(
+            [sys.executable, "-m", "corral", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_lifecycle_rejects_traversal_absolute_and_dot_names(self) -> None:
+        self._install("alpha", ["alphacmd"])
+        traversal_victim = self.xdg / "corral" / "victim"
+        traversal_victim.mkdir(parents=True)
+        (traversal_victim / "keep.txt").write_text("keep", encoding="utf-8")
+        absolute_victim = self.base / "abs-victim"
+        absolute_victim.mkdir()
+        (absolute_victim / "keep.txt").write_text("keep", encoding="utf-8")
+        plugins_root = self.root.resolve()
+
+        bad_names = ["../victim", str(absolute_victim), ".", "..", "alpha/../victim", "", "alpha\n"]
+        for bad in bad_names:
+            with self.subTest(name=bad):
+                with self.assertRaises(plugins.PluginError) as ctx:
+                    plugins.remove_plugin(bad, sync_skills=False, root=self.root)
+                self.assertEqual(ctx.exception.code, "invalid_name")
+                self.assertEqual(ctx.exception.exit_code, EXIT_USAGE)
+                self.assertTrue((traversal_victim / "keep.txt").is_file())
+                self.assertTrue((absolute_victim / "keep.txt").is_file())
+                self.assertTrue((plugins_root / "alpha").is_dir())
+
+        with self.assertRaises(plugins.PluginError) as dry_ctx:
+            plugins.remove_plugin("../victim", dry_run=True, sync_skills=False, root=self.root)
+        self.assertEqual(dry_ctx.exception.code, "invalid_name")
+        self.assertTrue((traversal_victim / "keep.txt").is_file())
+
+        with self.assertRaises(plugins.PluginError) as toggle_ctx:
+            plugins.set_plugin_enabled("../victim", enabled=False, root=self.root)
+        self.assertEqual(toggle_ctx.exception.code, "invalid_name")
+        self.assertTrue((traversal_victim / "keep.txt").is_file())
+
+        with self.assertRaises(plugins.PluginError) as upgrade_ctx:
+            plugins.upgrade_plugin("alpha\n", dry_run=True, root=self.root)
+        self.assertEqual(upgrade_ctx.exception.code, "invalid_name")
+        self.assertTrue((plugins_root / "alpha").is_dir())
+
+        # Legitimate removal still works and publishes a coherent index.
+        res = plugins.remove_plugin("alpha", sync_skills=False, root=self.root)
+        self.assertEqual(res["name"], "alpha")
+        self.assertFalse((plugins_root / "alpha").exists())
+        self.assertNotIn("alpha", plugins.load_index(self.root)["plugins"])
+
+    def test_lifecycle_refuses_symlinked_plugin_directory(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        self.root.mkdir(parents=True, exist_ok=True)
+        link = self.root / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+
+        for operation in (
+            lambda: plugins.remove_plugin("linked", sync_skills=False, root=self.root),
+            lambda: plugins.set_plugin_enabled("linked", enabled=False, root=self.root),
+        ):
+            with self.assertRaises(plugins.PluginError) as ctx:
+                operation()
+            self.assertEqual(ctx.exception.code, "unsafe_plugin_path")
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((outside / "keep.txt").is_file())
+
+    def test_invalid_sibling_manifest_does_not_block_remove_or_toggle(self) -> None:
+        self._install("alpha", ["alphacmd"])
+        self._install("beta", ["betacmd"])
+        broken = self.root / "broken"
+        broken.mkdir(parents=True)
+        (broken / "plugin.json").write_text('{"schema_version": 99}', encoding="utf-8")
+
+        res = plugins.remove_plugin("alpha", sync_skills=False, root=self.root)
+        self.assertEqual(res["name"], "alpha")
+        index = plugins.load_index(self.root)
+        self.assertNotIn("alpha", index["plugins"])
+        self.assertIn("beta", index["plugins"])
+        self.assertNotIn("alphacmd", index["commands"])
+        self.assertEqual([entry["dir"] for entry in index["invalid"]], [str(broken)])
+        self.assertIsNone(plugins.resolve_command("alphacmd", root=self.root))
+        self.assertEqual(plugins.resolve_command("betacmd", root=self.root)["name"], "beta")
+
+        plugins.set_plugin_enabled("beta", enabled=False, root=self.root)
+        index = plugins.load_index(self.root)
+        self.assertFalse(index["plugins"]["beta"]["enabled"])
+        self.assertIsNone(plugins.resolve_command("betacmd", root=self.root))
+        plugins.set_plugin_enabled("beta", enabled=True, root=self.root)
+
+        listed = plugins.list_plugins(root=self.root)
+        by_name = {item["name"]: item for item in listed["plugins"]}
+        self.assertEqual(by_name["broken"]["status"], "invalid_manifest")
+        self.assertFalse(by_name["broken"]["enabled"])
+        self.assertTrue(by_name["broken"]["issue"])
+        self.assertEqual(by_name["beta"]["status"], "ready")
+
+        doc = plugins.doctor_plugins(fix=True, root=self.root)
+        self.assertFalse(doc["healthy"])
+        self.assertTrue(doc["index_rebuilt"])
+        self.assertTrue(doc["index_exists"])
+        checks = {check["name"]: check for check in doc["checks"]}
+        self.assertFalse(checks["broken"]["ok"])
+        self.assertTrue(checks["beta"]["ok"])
+        index = plugins.load_index(self.root)
+        self.assertIn("beta", index["plugins"])
+        self.assertEqual([entry["dir"] for entry in index["invalid"]], [str(broken)])
+
+    def test_remove_and_toggle_restore_state_when_index_publication_fails(self) -> None:
+        self._install("alpha", ["alphacmd"])
+
+        with mock.patch.object(plugins, "rebuild_index", side_effect=RuntimeError("cannot publish index")):
+            with self.assertRaisesRegex(RuntimeError, "cannot publish index"):
+                plugins.remove_plugin("alpha", sync_skills=False, root=self.root)
+        self.assertTrue((self.root / "alpha" / "plugin.json").is_file())
+        self.assertIn("alpha", plugins.load_index(self.root)["plugins"])
+
+        with mock.patch.object(plugins, "rebuild_index", side_effect=RuntimeError("cannot publish index")):
+            with self.assertRaisesRegex(RuntimeError, "cannot publish index"):
+                plugins.set_plugin_enabled("alpha", enabled=False, root=self.root)
+        manifest = json.loads((self.root / "alpha" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["enabled"])
+        self.assertTrue(plugins.load_index(self.root)["plugins"]["alpha"]["enabled"])
+
+    def test_corrupted_entrypoint_dispatch_returns_structured_error(self) -> None:
+        self._install("demo", ["demo"])
+        (self.root / "demo" / "bin" / "corral-demo").unlink()
+
+        result = self._run_cli("demo", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "invalid_entrypoint")
+        self.assertTrue(any("plugin doctor --fix" in cmd for cmd in payload["error"]["next_commands"]))
+
+    def test_interactive_dispatch_failure_prints_message_without_traceback(self) -> None:
+        from corral import bootstrap
+
+        self._install("demo", ["demo"])
+        (self.root / "demo" / "bin" / "corral-demo").unlink()
+        plugin = plugins.resolve_command("demo", root=self.root)
+        self.assertIsNotNone(plugin)
+        fake_stdout = mock.Mock()
+        fake_stdout.isatty.return_value = True
+        with (
+            mock.patch.object(sys, "argv", ["corral", "demo"]),
+            mock.patch.object(sys, "stdout", fake_stdout),
+            mock.patch.object(plugins, "resolve_command", return_value=plugin),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                bootstrap.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("not executable", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
+class PluginConflictIsolationTests(unittest.TestCase):
+    """Command-conflict isolation, explicit rejection, and removal transaction order."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.xdg = self.base / "xdg"
+        self.root = self.xdg / "corral" / "plugins"
+        self.src = self.base / "src"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": str(self.xdg),
+                "XDG_CACHE_HOME": str(self.base / "cache"),
+                "XDG_STATE_HOME": str(self.base / "state"),
+                "CORRAL_SKILL_SYNC_BACKEND": "none",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _install(self, name: str, commands: list[str]) -> None:
+        source = _write_dummy_plugin(self.src, name=name, commands=commands)
+        plugins.install_plugin(str(source), sync_skills=False, root=self.root)
+
+    def _drop(self, name: str, commands: list[str], *, dir_name: str | None = None) -> Path:
+        return _write_dummy_plugin(self.root, name=name, commands=commands, dir_name=dir_name)
+
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env.update(
+            {
+                "XDG_CONFIG_HOME": str(self.xdg),
+                "XDG_CACHE_HOME": str(self.base / "cache"),
+                "XDG_STATE_HOME": str(self.base / "state"),
+                "CORRAL_SKILL_SYNC_BACKEND": "none",
+                "CORRAL_PLUGIN_NO_EXEC": "1",
+            }
+        )
+        src_dir = str(Path(__file__).resolve().parent.parent / "src")
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        return subprocess.run(
+            [sys.executable, "-m", "corral", *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_conflicting_sibling_is_isolated_without_blocking_unrelated_lifecycle(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        self._install("beta", ["betacmd"])
+        alpha_entry = json.dumps(plugins.load_index(self.root)["plugins"]["alpha"], sort_keys=True)
+        alpha_manifest = (self.root / "alpha" / "plugin.json").read_bytes()
+
+        dropped = self._drop("bad", ["sharedcmd", "badcmd"])
+        dropped_manifest = (dropped / "plugin.json").read_bytes()
+
+        res = plugins.remove_plugin("beta", sync_skills=False, root=self.root)
+        self.assertEqual(res["name"], "beta")
+
+        index = plugins.load_index(self.root)
+        self.assertNotIn("beta", index["plugins"])
+        self.assertEqual(index["commands"], {"sharedcmd": "alpha"})
+        self.assertEqual(json.dumps(index["plugins"]["alpha"], sort_keys=True), alpha_entry)
+        self.assertEqual(plugins.resolve_command("sharedcmd", root=self.root)["name"], "alpha")
+        self.assertIsNone(plugins.resolve_command("betacmd", root=self.root))
+        self.assertIsNone(plugins.resolve_command("badcmd", root=self.root))
+
+        self.assertEqual(len(index["invalid"]), 1)
+        conflict = index["invalid"][0]
+        self.assertEqual(conflict["name"], "bad")
+        self.assertEqual(conflict["reason"], "command_conflict")
+        self.assertEqual(conflict["command"], "sharedcmd")
+        self.assertEqual(conflict["owner"], "alpha")
+        self.assertEqual(conflict["state"], "conflict")
+        self.assertEqual(conflict["dir"], str(dropped.resolve()))
+        self.assertIn("sharedcmd", conflict["error"])
+        self.assertIn("alpha", conflict["error"])
+
+        # No collateral mutation: the survivor and the isolated sibling are untouched.
+        self.assertEqual((dropped / "plugin.json").read_bytes(), dropped_manifest)
+        self.assertEqual((self.root / "alpha" / "plugin.json").read_bytes(), alpha_manifest)
+        self.assertTrue((dropped / "bin" / "corral-demo").is_file())
+
+        listed = {item["name"]: item for item in plugins.list_plugins(root=self.root)["plugins"]}
+        self.assertEqual(listed["alpha"]["status"], "ready")
+        self.assertNotIn("beta", listed)
+        self.assertEqual(listed["bad"]["status"], "command_conflict")
+        self.assertFalse(listed["bad"]["enabled"])
+        self.assertIn("sharedcmd", listed["bad"]["issue"])
+        self.assertIn("alpha", listed["bad"]["issue"])
+        conflicted = plugins.resolve_conflicting_command("badcmd", root=self.root)
+        self.assertIsNotNone(conflicted)
+        self.assertEqual(conflicted["name"], "bad")
+        self.assertIsNone(plugins.resolve_conflicting_command("betacmd", root=self.root))
+
+    def test_isolated_claimant_never_inherits_a_vacated_command_without_approval(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        self._drop("bad", ["sharedcmd", "badcmd"])
+
+        plugins.set_plugin_enabled("alpha", enabled=False, root=self.root)
+        index = plugins.load_index(self.root)
+        self.assertEqual(index["commands"], {})
+        self.assertIsNone(plugins.resolve_command("sharedcmd", root=self.root))
+        self.assertIsNone(plugins.resolve_command("badcmd", root=self.root))
+        conflict = index["invalid"][0]
+        self.assertEqual(conflict["name"], "bad")
+        self.assertEqual(conflict["command"], "sharedcmd")
+        self.assertEqual(conflict["owner"], "alpha")
+        self.assertEqual(conflict["state"], "vacated")
+
+        # Removing the previous owner does not hand its command to the dropped directory.
+        plugins.remove_plugin("alpha", sync_skills=False, root=self.root)
+        index = plugins.load_index(self.root)
+        self.assertEqual(index["commands"], {})
+        self.assertIsNone(plugins.resolve_command("sharedcmd", root=self.root))
+        self.assertEqual([entry["name"] for entry in index["invalid"]], ["bad"])
+
+        # An explicit enable is the approval path.
+        plugins.set_plugin_enabled("bad", enabled=True, root=self.root)
+        index = plugins.load_index(self.root)
+        self.assertEqual(index["commands"], {"badcmd": "bad", "sharedcmd": "bad"})
+        self.assertNotIn("invalid", index)
+        self.assertEqual(plugins.resolve_command("sharedcmd", root=self.root)["name"], "bad")
+        listed = {item["name"]: item for item in plugins.list_plugins(root=self.root)["plugins"]}
+        self.assertEqual(listed["bad"]["status"], "ready")
+        self.assertTrue(listed["bad"]["enabled"])
+
+    def test_conflicting_directories_without_ownership_evidence_fail_closed(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._drop("aaa", ["sharedcmd"])
+        self._drop("bbb", ["sharedcmd"])
+
+        index = plugins.rebuild_index(self.root)
+        self.assertEqual(index["commands"], {})
+        self.assertIsNone(plugins.resolve_command("sharedcmd", root=self.root))
+        conflicts = {entry["name"]: entry for entry in index["invalid"]}
+        self.assertEqual(sorted(conflicts), ["aaa", "bbb"])
+        self.assertEqual(conflicts["aaa"]["state"], "unresolved")
+        self.assertEqual(plugins.resolve_conflicting_command("sharedcmd", root=self.root)["name"], "aaa")
+
+        plugins.set_plugin_enabled("bbb", enabled=True, root=self.root)
+        self.assertEqual(plugins.resolve_command("sharedcmd", root=self.root)["name"], "bbb")
+
+    def test_install_and_enable_still_reject_conflicting_claims(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        self._drop("bad", ["sharedcmd"])
+        plugins.rebuild_index(self.root)
+        index_before = (self.root / "index.json").read_bytes()
+        alpha_manifest = (self.root / "alpha" / "plugin.json").read_bytes()
+
+        source = _write_dummy_plugin(self.src, name="gamma", commands=["sharedcmd"])
+        with self.assertRaises(plugins.PluginError) as ctx:
+            plugins.install_plugin(str(source), sync_skills=False, root=self.root)
+        self.assertEqual(ctx.exception.code, "command_conflict")
+        self.assertEqual(ctx.exception.exit_code, EXIT_CONFLICT)
+        self.assertFalse((self.root / "gamma").exists())
+        self.assertEqual((self.root / "index.json").read_bytes(), index_before)
+        self.assertEqual((self.root / "alpha" / "plugin.json").read_bytes(), alpha_manifest)
+
+        with self.assertRaises(plugins.PluginError) as enable_ctx:
+            plugins.set_plugin_enabled("bad", enabled=True, root=self.root)
+        self.assertEqual(enable_ctx.exception.code, "command_conflict")
+        self.assertEqual((self.root / "index.json").read_bytes(), index_before)
+        self.assertEqual((self.root / "alpha" / "plugin.json").read_bytes(), alpha_manifest)
+
+        # An unrelated install still succeeds while the conflict exists.
+        self._install("gamma", ["gammacmd"])
+        index = plugins.load_index(self.root)
+        self.assertEqual(index["commands"]["gammacmd"], "gamma")
+        self.assertEqual(index["commands"]["sharedcmd"], "alpha")
+        self.assertEqual([entry["name"] for entry in index["invalid"]], ["bad"])
+
+    def test_doctor_reports_conflict_and_keeps_unrelated_plugins_usable(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        self._install("beta", ["betacmd"])
+        dropped = self._drop("bad", ["sharedcmd"])
+        dropped_manifest = (dropped / "plugin.json").read_bytes()
+
+        doc = plugins.doctor_plugins(fix=True, root=self.root)
+        self.assertFalse(doc["healthy"])
+        self.assertTrue(doc["index_rebuilt"])
+        self.assertTrue(doc["index_exists"])
+        checks = {check["name"]: check for check in doc["checks"]}
+        self.assertTrue(checks["alpha"]["ok"])
+        self.assertTrue(checks["beta"]["ok"])
+        self.assertFalse(checks["bad"]["ok"])
+        self.assertIn("sharedcmd", checks["bad"]["issue"])
+        self.assertIn("alpha", checks["bad"]["issue"])
+        self.assertEqual(doc["repaired"], [])
+        self.assertEqual((dropped / "plugin.json").read_bytes(), dropped_manifest)
+        self.assertEqual(plugins.resolve_command("betacmd", root=self.root)["name"], "beta")
+        self.assertEqual([entry["name"] for entry in plugins.load_index(self.root)["invalid"]], ["bad"])
+
+        # Removing the isolated directory restores a healthy report.
+        plugins.remove_plugin("bad", sync_skills=False, root=self.root)
+        doc = plugins.doctor_plugins(fix=True, root=self.root)
+        self.assertTrue(doc["healthy"])
+        self.assertNotIn("invalid", plugins.load_index(self.root))
+
+    def test_dispatch_reports_isolated_plugin_instead_of_unknown_command(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        self._drop("bad", ["sharedcmd", "badcmd"])
+        plugins.rebuild_index(self.root)
+
+        served = self._run_cli("sharedcmd")
+        self.assertEqual(served.returncode, EXIT_OK, served.stderr)
+        self.assertEqual(json.loads(served.stdout)["argv"], ["sharedcmd"])
+
+        blocked = self._run_cli("badcmd", "--json")
+        self.assertEqual(blocked.returncode, EXIT_CONFLICT)
+        self.assertNotIn("Traceback", blocked.stderr)
+        payload = json.loads(blocked.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "plugin_conflict")
+        self.assertIn("bad", payload["error"]["message"])
+        self.assertTrue(any("plugin remove bad" in cmd for cmd in payload["error"]["next_commands"]))
+
+    def test_interactive_conflict_message_names_the_isolated_plugin(self) -> None:
+        from corral import bootstrap
+
+        self._install("alpha", ["sharedcmd"])
+        self._drop("bad", ["sharedcmd", "badcmd"])
+        plugins.rebuild_index(self.root)
+
+        fake_stdout = mock.Mock()
+        fake_stdout.isatty.return_value = True
+        with (
+            mock.patch.object(sys, "argv", ["corral", "badcmd"]),
+            mock.patch.object(sys, "stdout", fake_stdout),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                bootstrap.main()
+        self.assertEqual(ctx.exception.code, EXIT_CONFLICT)
+        self.assertIn("isolated", stderr.getvalue())
+        self.assertIn("plugin remove bad", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_duplicate_manifest_name_cannot_take_over_an_installed_plugin(self) -> None:
+        self._install("alpha", ["sharedcmd"])
+        alpha_entry = plugins.load_index(self.root)["plugins"]["alpha"]
+        dropped = self._drop("alpha", ["sharedcmd"], dir_name="aaa-alpha")
+
+        plugins.rebuild_index(self.root)
+        index = plugins.load_index(self.root)
+        self.assertEqual(index["plugins"]["alpha"]["plugin_dir"], alpha_entry["plugin_dir"])
+        self.assertEqual(index["plugins"]["alpha"]["entrypoint"], alpha_entry["entrypoint"])
+        self.assertEqual(index["commands"], {"sharedcmd": "alpha"})
+        duplicate = [entry for entry in index["invalid"] if entry.get("reason") == "duplicate_name"]
+        self.assertEqual([entry["dir"] for entry in duplicate], [str(dropped)])
+        resolved = plugins.resolve_command("sharedcmd", root=self.root)
+        self.assertEqual(resolved["entrypoint"], alpha_entry["entrypoint"])
+
+    def test_remove_publishes_the_index_before_unsyncing_skills(self) -> None:
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        log_file = self.base / "skills_calls.log"
+        skills_shim = bin_dir / "skills"
+        skills_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        os.chmod(skills_shim, 0o755)
+
+        source = _write_dummy_plugin(self.src, name="demo", commands=["demo"])
+        skill_dir = source / "skills" / "corral-demo"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: corral-demo\ndescription: d\n---\n", encoding="utf-8")
+        manifest = json.loads((source / "plugin.json").read_text(encoding="utf-8"))
+        manifest["skills_dir"] = "skills"
+        (source / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        plugins.install_plugin(str(source), sync_skills=False, root=self.root)
+
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": str(bin_dir), "CORRAL_SKILL_SYNC_BACKEND": "skills"},
+            clear=False,
+        ):
+            # A failed publication restores the plugin with its registrations intact.
+            with mock.patch.object(plugins, "rebuild_index", side_effect=RuntimeError("cannot publish index")):
+                with self.assertRaisesRegex(RuntimeError, "cannot publish index"):
+                    plugins.remove_plugin("demo", root=self.root)
+            self.assertTrue((self.root / "demo" / "plugin.json").is_file())
+            self.assertFalse(log_file.exists())
+            self.assertIn("demo", plugins.load_index(self.root)["plugins"])
+
+            # On success the index is already coherent when skills are unsynced,
+            # and skill names are read from the retired copy.
+            published: list[dict] = []
+            real_unsync = plugins.unsync_plugin_skills
+
+            def _spy(name, skills_dir=None, *, dry_run=False):
+                published.append(plugins.load_index(self.root))
+                return real_unsync(name, skills_dir, dry_run=dry_run)
+
+            with mock.patch.object(plugins, "unsync_plugin_skills", side_effect=_spy):
+                res = plugins.remove_plugin("demo", root=self.root)
+
+        self.assertTrue(published)
+        self.assertNotIn("demo", published[0]["plugins"])
+        self.assertNotIn("demo", plugins.load_index(self.root)["plugins"])
+        self.assertEqual(res["skill_sync"]["backend"], "skills")
+        self.assertEqual(res["skill_sync"]["status"], "applied")
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+        removes = [argv for argv in calls if argv[:1] == ["remove"]]
+        self.assertEqual(len(removes), 1)
+        self.assertIn("corral-demo", removes[0])
 
 
 if __name__ == "__main__":

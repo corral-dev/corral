@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import re
 import threading
@@ -52,6 +53,9 @@ from corral.remote.sessions import (
 
 _PAIRING_TTL = 10 * 60  # 配对码有效期：够扫码，又不至于长期挂着一个可用凭据
 _EVENT_RECONCILE_MIN_INTERVAL = 0.5
+# A slow watch must not accumulate an unbounded per-channel event backlog.
+_MAX_HELD_EVENT_COUNT = 512
+_MAX_HELD_EVENT_BYTES = 2 * 1024 * 1024
 
 # 只读配对允许的方法（看会话 / 画面 / 搜索；不能输入、不能改布局、不能启停）
 _READONLY_METHODS = frozenset(
@@ -306,11 +310,102 @@ class Connection:
         # Per connection, so one device's cold history read cannot make another
         # device's `projects.list` or `terminal.peek` retry.
         self.read_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_READS)
+        # Ordered snapshot handoff for one channel. A `session.watch` response is
+        # the baseline its following ephemeral frames apply to, so events for
+        # that channel are queued while the response is built and written, then
+        # flushed against that baseline in order. `_channel_gates` serialises
+        # concurrent watch responses per channel; `_held_events` is a per-channel
+        # FIFO guarded by `_event_lock`. Other channels and other connections are
+        # never gated.
+        self._event_lock = threading.RLock()
+        self._channel_gates: dict[str, tuple[threading.RLock, int]] = {}
+        self._held_events: dict[str, _HeldEventQueue] = {}
 
     def emit(self, message: dict, *, data: bool = False) -> None:
         """按平面发一帧。数据面未附着或 ``data=False`` 时走控制面。"""
         writer = self.data_send if data and self.data_send is not None else self.send
         writer(message)
+
+    def _channel_gate(self, channel: str) -> threading.RLock:
+        with self._event_lock:
+            existing = self._channel_gates.get(channel)
+            gate, users = existing if existing is not None else (threading.RLock(), 0)
+            self._channel_gates[channel] = (gate, users + 1)
+            return gate
+
+    def _release_channel_gate(self, channel: str) -> None:
+        with self._event_lock:
+            gate, users = self._channel_gates[channel]
+            if users == 1:
+                del self._channel_gates[channel]
+            else:
+                self._channel_gates[channel] = (gate, users - 1)
+
+    @contextlib.contextmanager
+    def channel_baseline(self, channel: str):
+        """Hold a channel's events across one snapshot response and its write.
+
+        The caller reads the snapshot and writes the response inside this
+        context, records what the response actually carries with
+        ``baseline.snapshot(payload)``, and the flush then resolves the queued
+        frames against exactly that baseline. Concurrent watch workers are
+        serialised per channel; callers must not nest one baseline for the same
+        channel.
+        """
+        gate = self._channel_gate(channel)
+        try:
+            with gate:
+                with self._event_lock:
+                    self._held_events[channel] = _HeldEventQueue()
+                baseline = _ChannelBaseline()
+                try:
+                    yield baseline
+                finally:
+                    self._flush_held_events(channel, baseline)
+        finally:
+            self._release_channel_gate(channel)
+
+    def emit_event(self, channel: str, message: dict, *, data: bool = False) -> None:
+        """Deliver a pushed event, or queue it behind an active channel baseline."""
+        if channel.startswith("session:"):
+            with self._event_lock:
+                held = self._held_events.get(channel)
+                if held is not None:
+                    held.append(message, data)
+                else:
+                    # Keep the admission check and writer handoff atomic with
+                    # installing a snapshot gate. Otherwise an earlier event
+                    # can be delayed until after the watch response.
+                    self.emit(message, data=data)
+            return
+        self.emit(message, data=data)
+
+    def _flush_held_events(self, channel: str, baseline: _ChannelBaseline) -> None:
+        with self._event_lock:
+            pending = self._held_events.pop(channel, None)
+            if pending is None:
+                return
+            if pending.overflowed:
+                # The batch may have lost durable as well as ephemeral frames.
+                # One explicit gap instructs the client to fetch a fresh tail.
+                try:
+                    self.emit(protocol.event(channel, {"resync": True}))
+                except Exception:
+                    pass
+                return
+            held = pending.frames
+            if not baseline.written:
+                # No baseline reached the client: durable frames still have to
+                # be delivered, but a stream frame would be applied without
+                # one, so it waits for the next watch response instead.
+                held = [frame for frame in held if not frame.stream_id]
+            # Keep the lock across the writes: an event admitted after this
+            # pop must reach the writer after the queued frames, not before.
+            for frame in _rebase_held_frames(held, baseline.streams):
+                try:
+                    self.emit(frame.message, data=frame.lane)
+                except Exception:
+                    continue
 
 
 # A request that needs session data while the host's first scan is still
@@ -782,7 +877,7 @@ class RemoteService:
             if is_stream_event and not connection.chat_streaming:
                 continue
             try:
-                connection.emit(message, data=via_data)
+                connection.emit_event(channel, message, data=via_data)
             except Exception:
                 continue
 
@@ -905,12 +1000,14 @@ class RemoteService:
         data,
         inbound,
         started: float,
-    ) -> None:
+    ) -> bool:
         """Shared success serialization: timing audit, writer, compression.
 
         Used by both the serial `_handle_request` path and the split
         sessions.watch payload worker so large list responses share response
-        routing instead of growing a second sender.
+        routing instead of growing a second sender. Returns whether the
+        response reached the writer: a failed write must not be treated as a
+        delivered `session.watch` baseline.
         """
         duration_ms = int((time.perf_counter() - started) * 1000)
         writer = self._writer_for_response(connection, method, inbound)
@@ -936,10 +1033,11 @@ class RemoteService:
                     int(message.get("id") or 0), protocol.E_INTERNAL, t("remote.err.internal"),
                 ))
             except Exception:
-                return
-            return
+                return False
+            return False
         if negotiate_compression:
             connection.compression_enabled = True
+        return True
 
     def _dispatch_sessions_watch(self, connection: Connection, message: dict, *, reply=None) -> None:
         """Split sessions.watch: subscribe inline, payload off-thread.
@@ -1092,6 +1190,7 @@ class RemoteService:
         def run() -> None:
             registered = False
             adopted = False
+            initial: dict | None = None
 
             def discard_temporary_watch() -> None:
                 nonlocal registered
@@ -1108,33 +1207,60 @@ class RemoteService:
                     return
                 try:
                     if needs_hub_watch:
+                        # The cold read needs no gate: nothing can be delivered
+                        # before this channel is attached.
                         initial = self.hub.watch_conversation(
                             key, limit=limit, after_seq=after_seq, generation=generation,
                         )
                         registered = True
+                    # A stream-enabled client applies this response as the
+                    # baseline for the frames that follow. Hold the channel and
+                    # serialise with other watch responses until the write has
+                    # completed, so no newer delta can overtake the baseline.
+                    gate = (
+                        connection.channel_baseline(channel)
+                        if connection.chat_streaming
+                        else contextlib.nullcontext()
+                    )
+                    with gate as baseline:
+                        if needs_hub_watch:
+                            with self._lock:
+                                if (
+                                    not connection.closed
+                                    and connection.session_watch_epochs.get(key, 0) == epoch
+                                    and channel not in connection.channels
+                                ):
+                                    adopted = self._subscribe_locked(connection, channel)
+                                if connection.session_watch_epochs.get(key, 0) == epoch:
+                                    connection.session_watch_pending.discard(key)
+                            if not adopted:
+                                discard_temporary_watch()
                         with self._lock:
-                            if (
-                                not connection.closed
-                                and connection.session_watch_epochs.get(key, 0) == epoch
-                                and channel not in connection.channels
-                            ):
-                                adopted = self._subscribe_locked(connection, channel)
-                            if connection.session_watch_epochs.get(key, 0) == epoch:
-                                connection.session_watch_pending.discard(key)
-                        if adopted:
-                            # Close the gap between the cold first page and channel
-                            # attachment. This also replays deltas buffered meanwhile.
+                            attached = channel in connection.channels and not connection.closed
+                        if attached:
+                            # Fresh page: closes the pre-attach gap, replays buffered
+                            # deltas, and never returns a baseline older than a frame
+                            # this connection has already received.
                             payload = self.hub.conversation_watch_page(
                                 key, limit=limit, after_seq=after_seq, generation=generation,
                             )
-                        else:
-                            discard_temporary_watch()
+                        elif initial is not None:
                             payload = initial
-                    else:
-                        payload = self.hub.conversation_watch_page(
-                            key, limit=limit, after_seq=after_seq, generation=generation,
+                        else:
+                            payload = self.hub.conversation_watch_page(
+                                key, limit=limit, after_seq=after_seq, generation=generation,
+                            )
+                        payload = _filter_stream_snapshot(connection, payload)
+                        # The flush resolves held stream frames against the
+                        # revisions this response actually carries, so a chunk
+                        # the snapshot already reflects is dropped instead of
+                        # reapplied on top of it. A failed write records no
+                        # baseline, and the flush then withholds stream frames.
+                        delivered = self._send_success(
+                            connection, method, message, payload, inbound, started,
                         )
-                    payload = _filter_stream_snapshot(connection, payload)
+                        if baseline is not None and delivered:
+                            baseline.snapshot(payload)
                 except ActionError as exc:
                     discard_temporary_watch()
                     try:
@@ -1150,14 +1276,6 @@ class RemoteService:
                     except Exception:
                         pass
                     return
-                try:
-                    self._send_success(connection, method, message, payload, inbound, started)
-                except Exception as exc:
-                    observe.event("remote_method_failed", method=method, error=str(exc))
-                    try:
-                        inbound(protocol.error(req_id, protocol.E_INTERNAL, t("remote.err.internal")))
-                    except Exception:
-                        pass
             finally:
                 if needs_hub_watch:
                     with self._lock:
@@ -1290,8 +1408,17 @@ class RemoteService:
 
         未附着数据面时全部走 ``inbound``（旧手机即现有唯一 ``send``）。
         开在「错误平面」上的调用仍处理，只是大包优先改走数据面写出。
+
+        ``session.watch`` is the baseline for the ephemeral stream frames that
+        follow it. A stream-enabled client receives those frames on the control
+        lane, so its snapshot must share that ordered lane too; a data-plane
+        response can otherwise arrive after a newer delta and overwrite the
+        client's draft. Clients without chat streaming never receive stream
+        frames and keep the data-plane response.
         """
         if method in _DATA_PAYLOAD_METHODS and connection.data_send is not None:
+            if method == protocol.M_SESSION_WATCH and connection.chat_streaming:
+                return connection.send
             return connection.data_send
         return inbound
 
@@ -2424,7 +2551,9 @@ class RemoteService:
     def _broadcast_plugin_capabilities(self, plugin_caps: dict) -> None:
         quotas_enabled = self._explicit_quotas or ("subswap" in plugin_caps)
         if not quotas_enabled:
-            self.quotas.stop()
+            # Pause, never shut down: clients keep their quota channel
+            # subscriptions, so re-enabling must resume the same watchers.
+            self.quotas.suspend()
         message = protocol.event(
             protocol.CH_CAPABILITIES,
             {
@@ -2443,6 +2572,10 @@ class RemoteService:
                 conn.emit(message, data=False)
             except Exception:
                 continue
+        if quotas_enabled:
+            # Broadcast the capability first, then push a current snapshot to
+            # the subscriptions that survived the pause.
+            self.quotas.resume()
 
     def _plugin_list(self, connection: Connection, params: dict):
         del connection, params
@@ -2540,6 +2673,242 @@ def _filter_stream_snapshot(connection: Connection, payload: dict) -> dict:
     filtered = dict(payload)
     filtered.pop("active_streams", None)
     return filtered
+
+
+class _ChannelBaseline:
+    """Stream revisions carried by the `session.watch` response being written.
+
+    ``written`` separates "the response was handed to the writer" from "the
+    worker failed before it could be". Stream frames are only delivered once a
+    baseline exists for them; a failed response drops them instead of pushing
+    deltas the client has no baseline for.
+    """
+
+    __slots__ = ("streams", "written")
+
+    def __init__(self) -> None:
+        self.streams: dict[str, tuple[int, str]] = {}
+        self.written = False
+
+    def snapshot(self, payload: dict) -> None:
+        self.streams = _stream_baseline(payload)
+        self.written = True
+
+
+class _HeldEventQueue:
+    """Bound all held input, even when adjacent stream chunks coalesce."""
+
+    __slots__ = ("frames", "event_count", "payload_bytes", "overflowed")
+
+    def __init__(self) -> None:
+        self.frames: list[_HeldFrame] = []
+        self.event_count = 0
+        self.payload_bytes = 0
+        self.overflowed = False
+
+    def append(self, message: dict, lane: bool) -> None:
+        if self.overflowed:
+            return
+        size = len(protocol.dumps(message))
+        if self.event_count >= _MAX_HELD_EVENT_COUNT or self.payload_bytes + size > _MAX_HELD_EVENT_BYTES:
+            self.frames.clear()
+            self.event_count = 0
+            self.payload_bytes = 0
+            self.overflowed = True
+            return
+        self.event_count += 1
+        self.payload_bytes += size
+        _hold_event(self.frames, message, lane)
+
+
+class _HeldFrame:
+    """One pushed frame queued behind a channel baseline.
+
+    Durable frames keep only the message and lane. A stream frame also keeps the
+    revision data a flush needs: the written snapshot is the baseline its
+    following deltas apply to, so a chunk whose revision that snapshot already
+    contains must never be replayed on top of it.
+    """
+
+    __slots__ = ("message", "lane", "stream_id", "op", "rev", "chunks")
+
+    def __init__(self, message: dict, lane: bool) -> None:
+        self.message = message
+        self.lane = lane
+        self.stream_id = ""
+        self.op = ""
+        self.rev = 0
+        self.chunks: list[tuple[int, str]] = []
+        payload = message.get("d")
+        if not isinstance(payload, dict) or payload.get("kind") != "stream":
+            return
+        stream_id = payload.get("stream_id")
+        if not isinstance(stream_id, str) or not stream_id:
+            return
+        try:
+            rev = int(payload.get("rev") or 0)
+        except (TypeError, ValueError):
+            return
+        self.stream_id = stream_id
+        self.op = str(payload.get("op") or "")
+        self.rev = rev
+        if self.op == "delta":
+            self.chunks.append((rev, str(payload.get("delta") or "")))
+
+    def merged_delta(self, chunks: list[tuple[int, str]]) -> dict:
+        """Rebuild this delta run as one frame covering `chunks[0]`..`chunks[-1]`.
+
+        ``first_rev`` is the oldest revision the frame's text covers. A client
+        that already applied a snapshot at or above a newer ``rev`` can compare
+        it with ``first_rev`` to notice overlap or a gap and refetch instead of
+        guessing.
+        """
+        payload = self.message.get("d")
+        payload = payload if isinstance(payload, dict) else {}
+        return {
+            **self.message,
+            "d": {
+                **payload,
+                "kind": "stream",
+                "op": "delta",
+                "first_rev": chunks[0][0],
+                "rev": chunks[-1][0],
+                "delta": "".join(chunk for _, chunk in chunks),
+            },
+        }
+
+
+def _stream_baseline(payload: dict) -> dict[str, tuple[int, str]]:
+    """Map the `active_streams` a watch response carries to (rev, text) per id."""
+    baseline: dict[str, tuple[int, str]] = {}
+    streams = payload.get("active_streams")
+    if not isinstance(streams, list):
+        return baseline
+    for item in streams:
+        if not isinstance(item, dict):
+            continue
+        stream_id = item.get("stream_id")
+        if not isinstance(stream_id, str) or not stream_id:
+            continue
+        try:
+            rev = int(item.get("rev") or 0)
+        except (TypeError, ValueError):
+            continue
+        baseline[stream_id] = (rev, str(item.get("text") or ""))
+    return baseline
+
+
+def _hold_event(frames: list[_HeldFrame], message: dict, lane: bool) -> None:
+    """Queue one event behind a channel baseline, coalescing stream frames.
+
+    Durable frames are appended unchanged. A stream frame merges only with the
+    immediately preceding queued frame for the same ``stream_id``: a delta or
+    ``clear`` never moves across an interleaved durable ``messages`` or
+    ``history_reset`` frame, which would change what the client applies to the
+    snapshot. Delta chunks keep their own revisions here; ``_rebase_held_frames``
+    drops the ones the written snapshot already contains. The enclosing queue
+    bounds all original events and their encoded bytes, even when coalesced.
+    """
+    frame = _HeldFrame(message, lane)
+    if not frame.stream_id:
+        frames.append(frame)
+        return
+    if frame.op == "clear":
+        frames[:] = [item for item in frames if item.stream_id != frame.stream_id]
+        frames.append(frame)
+        return
+    previous = frames[-1] if frames else None
+    if previous is None or previous.stream_id != frame.stream_id or previous.op == "clear":
+        frames.append(frame)
+        return
+    if frame.op == "replace":
+        # A replace carries full state, so it supersedes the queued run in place.
+        previous.message = message
+        previous.op = "replace"
+        previous.rev = frame.rev
+        previous.chunks = []
+        return
+    if frame.op != "delta":
+        frames.append(frame)
+        return
+    payload = message.get("d")
+    payload = payload if isinstance(payload, dict) else {}
+    chunk = str(payload.get("delta") or "")
+    if previous.op == "delta":
+        if frame.rev <= 0 or frame.rev != previous.rev + 1:
+            # A gap must stay visible: merging it would let the client append
+            # text it never received the beginning of.
+            frames.append(frame)
+            return
+        previous.message = message
+        previous.rev = frame.rev
+        previous.chunks.append((frame.rev, chunk))
+        return
+    # Delta on a queued replace: append to the full text, keeping the baseline
+    # rebase in charge of whether the result is still newer than the snapshot.
+    previous_payload = previous.message.get("d")
+    previous_payload = previous_payload if isinstance(previous_payload, dict) else {}
+    if frame.rev <= 0 or frame.rev != previous.rev + 1:
+        frames.append(frame)
+        return
+    merged = {
+        **payload,
+        "kind": "stream",
+        "op": "replace",
+        "rev": frame.rev,
+        "text": str(previous_payload.get("text") or "") + str(payload.get("delta") or ""),
+    }
+    merged.pop("delta", None)
+    previous.message = {**message, "d": merged}
+    previous.rev = frame.rev
+    previous.op = "replace"
+
+
+def _rebase_held_frames(
+    frames: list[_HeldFrame],
+    baseline: dict[str, tuple[int, str]],
+) -> list[_HeldFrame]:
+    """Resolve queued frames against the snapshot that was actually written.
+
+    Frames at or below the snapshot revision are already reflected by the
+    baseline and are dropped; the surviving chunks of one stream become a single
+    delta whose text begins at the snapshot revision. Durable frames are always
+    delivered, in queue order. Unknown stream ops pass through untouched.
+
+    A stream ``clear`` carries no revision, so a clear for a stream still in
+    the snapshot can be older or newer than the capture. Replace it with an
+    explicit resync rather than risk erasing a newer draft or retaining an ended
+    one. A clear for a stream absent from the snapshot is delivered normally.
+    """
+    output: list[_HeldFrame] = []
+    for frame in frames:
+        if not frame.stream_id:
+            output.append(frame)
+            continue
+        known = baseline.get(frame.stream_id)
+        if frame.op == "clear":
+            if known is None:
+                output.append(frame)
+            else:
+                output.append(_HeldFrame({**frame.message, "d": {"resync": True}}, frame.lane))
+            continue
+        if frame.op not in ("replace", "delta"):
+            output.append(frame)
+            continue
+        if frame.op == "replace":
+            if known is not None and frame.rev <= known[0]:
+                continue
+            output.append(frame)
+            continue
+        chunks = frame.chunks
+        if known is not None:
+            chunks = [item for item in chunks if item[0] > known[0]]
+            if not chunks:
+                continue
+        if chunks:
+            frame.message = frame.merged_delta(chunks)
+        output.append(frame)
+    return output
 
 
 def _key(params: dict) -> str:

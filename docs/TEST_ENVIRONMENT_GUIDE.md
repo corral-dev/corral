@@ -90,6 +90,28 @@ callback in isolation and profile it before attributing or dismissing it. The
 residual risk is an unmeasured UI responsiveness issue; do not suppress the
 warnings or treat the green suite as a latency measurement.
 
+In a later run with concurrent Xcode builds, the ordered relay-writer test timed
+out twice at its five-second deadline. An instrumented repeat retained the same
+1,200-frame workload: 630 frames had arrived at five seconds, all 1,200 arrived
+in contiguous counter order after 10.46 seconds, none were refused, and only one
+send was in flight. This establishes delayed completion for that run, not its
+cause or production throughput. A later retry delivered all 1,200 ordered
+frames quickly but observed one 59-byte frame still charged immediately after
+the fake sink appended it: the send watchdog had not finished settling. The
+fixture must wait for both delivery and budget settlement inside its existing
+five-second deadline, then separately assert both results; sink observation alone
+is not send completion. With that correction, all 15 transport-memory tests
+passed in 1.68 seconds. Complete diagnostics are under
+`~/.config/corral/validation/review.bl5KjV/`. Do not extend the deadline or hide
+asyncio diagnostics. Follow-up: make the fixture report delivered/pending/refused
+counts on timeout so a future failure distinguishes delay from a missing frame.
+The later remote-suite run also logged a 0.603-second callback in
+`LaneRecoveryTests.test_busy_event_loop_is_not_blamed_on_the_socket`: the test
+itself intentionally blocks its event loop for 0.6 seconds to verify that the
+watchdog does not confuse a host stall with a socket stall. That warning is an
+expected consequence of the fixture, not a responsiveness measurement; it
+remains visible and the test's recovery assertions passed.
+
 ## Archive-based Linux verification
 
 A prepared venv interpreter does not automatically place its executables on the

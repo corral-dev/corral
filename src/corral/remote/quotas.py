@@ -181,6 +181,7 @@ class QuotaHub:
         self._cond = threading.Condition(self._lock)
         self._watchers = 0
         self._stop = False
+        self._suspended = False
         self._poll_thread: threading.Thread | None = None
         self._last_payload: dict | None = None
         self._last_signature: str | None = None
@@ -188,6 +189,7 @@ class QuotaHub:
         self._last_refresh_at: float = 0.0
         self._inflight: dict[bool, _InflightCall] = {}
         self._background_refresh_running = False
+        self._refresh_pending = False
 
     def fast_snapshot(self) -> dict:
         """Return a fresh-enough cached payload in 0 ms, else do a fast local `subswap status` read."""
@@ -280,23 +282,33 @@ class QuotaHub:
         """Run one live refresh off-thread and push CH_QUOTAS when state changes."""
         prev_sig = _payload_signature(prev_payload) if prev_payload is not None else None
         with self._lock:
-            if self._stop or self._background_refresh_running:
+            if self._stop or self._suspended:
+                return
+            if self._background_refresh_running:
+                # Never lose the request behind an in-flight run: the run's
+                # finally starts exactly one follow-up refresh.
+                self._refresh_pending = True
                 return
             self._background_refresh_running = True
 
         def _run() -> None:
+            retry = False
             try:
                 payload = self.snapshot(refresh=True)
-                if self._stop:
-                    return
-                sig = _payload_signature(payload)
-                if (prev_sig is None or sig != prev_sig) and self._on_event is not None:
-                    self._on_event(protocol.CH_QUOTAS, payload)
+                if not (self._stop or self._suspended):
+                    sig = _payload_signature(payload)
+                    if (prev_sig is None or sig != prev_sig) and self._on_event is not None:
+                        self._on_event(protocol.CH_QUOTAS, payload)
             except Exception:
-                return
+                pass
             finally:
                 with self._lock:
                     self._background_refresh_running = False
+                    if self._refresh_pending:
+                        self._refresh_pending = False
+                        retry = not (self._stop or self._suspended)
+            if retry:
+                self.trigger_background_refresh(prev_payload=None)
 
         try:
             threading.Thread(
@@ -314,18 +326,50 @@ class QuotaHub:
             self._watchers = max(0, self._watchers - 1)
             self._cond.notify_all()
 
+    def suspend(self) -> None:
+        """Pause background polling for a capability toggle without shutting down.
+
+        Watcher accounting and the clients' channel subscriptions survive, so
+        re-enabling resumes the same poll thread and pushes fresh state without
+        a re-watch. ``stop()`` remains the only terminal shutdown.
+        """
+        with self._cond:
+            if self._stop or self._suspended:
+                return
+            self._suspended = True
+            self._cond.notify_all()
+
+    def resume(self) -> bool:
+        """Resume polling after a capability toggle; True when it re-enabled."""
+        with self._cond:
+            if self._stop or not self._suspended:
+                return False
+            self._suspended = False
+            self._cond.notify_all()
+            polling = self._watchers > 0
+            if polling:
+                self._ensure_poll_thread_locked()
+        if polling:
+            # Clients kept their subscription through the pause and may have
+            # received a disabled payload; push one current snapshot without
+            # waiting a full poll interval (and regardless of signature).
+            self.trigger_background_refresh(prev_payload=None)
+        return True
+
     def stop(self) -> None:
         """Stop background polling cleanly on daemon shutdown."""
         with self._cond:
             self._stop = True
+            self._suspended = False
             self._watchers = 0
+            self._refresh_pending = False
             thread = self._poll_thread
             self._cond.notify_all()
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
 
     def _ensure_poll_thread_locked(self) -> None:
-        if self._stop:
+        if self._stop or self._suspended:
             return
         if self._poll_thread is None or not self._poll_thread.is_alive():
             self._poll_thread = threading.Thread(
@@ -340,9 +384,13 @@ class QuotaHub:
             with self._cond:
                 if self._stop or self._watchers <= 0:
                     return
+                if self._suspended:
+                    # Parked, not leaked: suspend()/resume() reuses this thread.
+                    self._cond.wait()
+                    continue
                 self._cond.wait(timeout=self._poll_interval)
-                if self._stop or self._watchers <= 0:
-                    return
+                if self._stop or self._suspended or self._watchers <= 0:
+                    continue
                 prev_sig = self._last_signature
 
             try:
@@ -350,6 +398,10 @@ class QuotaHub:
             except Exception:
                 continue
 
+            if self._suspended:
+                # A toggle landed while the fetch was in flight; resume()
+                # triggers the refresh that is allowed to push.
+                continue
             if payload.get("pending"):
                 self.trigger_background_refresh(prev_payload=payload)
                 continue

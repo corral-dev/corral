@@ -197,6 +197,38 @@ class RemotePluginsProtocolTests(unittest.TestCase):
         unwatch_res = _rpc(self.service, full_conn, 7, protocol.M_PLUGIN_UNWATCH)
         self.assertTrue(unwatch_res["ok"])
 
+    def test_plugin_list_reports_isolated_conflict_as_unhealthy(self) -> None:
+        from corral import plugins
+
+        root = self.state_dir / "plugins"
+        plugins.install_plugin(
+            str(_write_plugin_src(self.src_root, name="alpha", commands=["sharedcmd"])),
+            sync_skills=False,
+            root=root,
+        )
+        plugins.install_plugin(
+            str(_write_plugin_src(self.src_root, name="beta", commands=["betacmd"])),
+            sync_skills=False,
+            root=root,
+        )
+        _write_plugin_src(root, name="bad", commands=["sharedcmd"])
+        plugins.rebuild_index(root)
+
+        res = _rpc(self.service, _paired_conn(self.service), 1, protocol.M_PLUGIN_LIST)
+        self.assertTrue(res["ok"], res)
+        snapshot = res["d"]
+        self.assertFalse(snapshot["healthy"])
+        by_name = {item["name"]: item for item in snapshot["plugins"]}
+        self.assertEqual(by_name["alpha"]["status"], "ready")
+        self.assertEqual(by_name["beta"]["status"], "ready")
+        self.assertEqual(by_name["bad"]["status"], "command_conflict")
+        self.assertIn("sharedcmd", by_name["bad"]["issue"])
+
+        # The isolated plugin advertises no remote namespaces either.
+        capabilities = plugins.remote_capabilities(root=root)
+        self.assertIn("alpha", capabilities)
+        self.assertNotIn("bad", capabilities)
+
     def test_readonly_and_unverified_remote_install_security_boundaries(self) -> None:
         ro_conn = _paired_conn(self.service, access="readonly")
         full_conn = _paired_conn(self.service, access="full")
@@ -231,6 +263,53 @@ class RemotePluginsProtocolTests(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             hub.start_install("workflow")
         self.assertIn("already running", str(ctx.exception))
+
+    def test_full_and_readonly_remote_remove_reject_traversal_without_deleting(self) -> None:
+        full_conn = _paired_conn(self.service, access="full")
+        ro_conn = _paired_conn(self.service, access="readonly")
+        plugins_root = self.xdg / "corral" / "plugins"
+        plugins_root.mkdir(parents=True, exist_ok=True)
+        traversal_victim = plugins_root.parent / "victim"
+        traversal_victim.mkdir()
+        (traversal_victim / "keep.txt").write_text("keep", encoding="utf-8")
+        absolute_victim = Path(self.tmp.name) / "abs-victim"
+        absolute_victim.mkdir()
+        (absolute_victim / "keep.txt").write_text("keep", encoding="utf-8")
+        bad_names = ("../victim", str(absolute_victim), ".", "alpha/../../victim")
+
+        for req_id, bad_name in enumerate(bad_names, start=40):
+            res = _rpc(self.service, full_conn, req_id, protocol.M_PLUGIN_REMOVE, {"name": bad_name})
+            self.assertFalse(res["ok"], f"remove accepted {bad_name!r}")
+            self.assertEqual(res["e"]["code"], protocol.E_USAGE)
+            self.assertTrue((traversal_victim / "keep.txt").is_file())
+            self.assertTrue((absolute_victim / "keep.txt").is_file())
+            self.assertTrue(plugins_root.is_dir())
+
+        forbidden = _rpc(self.service, ro_conn, 50, protocol.M_PLUGIN_REMOVE, {"name": "../victim"})
+        self.assertFalse(forbidden["ok"])
+        self.assertEqual(forbidden["e"]["code"], protocol.E_FORBIDDEN)
+        self.assertTrue((traversal_victim / "keep.txt").is_file())
+
+        toggle = _rpc(
+            self.service,
+            full_conn,
+            51,
+            protocol.M_PLUGIN_SET_ENABLED,
+            {"name": "../victim", "enabled": False},
+        )
+        self.assertFalse(toggle["ok"])
+        self.assertEqual(toggle["e"]["code"], protocol.E_USAGE)
+        self.assertTrue((traversal_victim / "keep.txt").is_file())
+
+        # A validated installed plugin remains removable over full-access RPC.
+        from corral import plugins
+
+        src = _write_plugin_src(self.src_root, name="demo", commands=["demo"])
+        plugins.install_plugin(str(src), sync_skills=False)
+        removed = _rpc(self.service, full_conn, 52, protocol.M_PLUGIN_REMOVE, {"name": "demo"})
+        self.assertTrue(removed["ok"], removed)
+        self.assertEqual(removed["d"]["removed"], "demo")
+        self.assertFalse((plugins_root / "demo").exists())
 
 
 class TUIPluginsModalTests(unittest.IsolatedAsyncioTestCase):

@@ -154,6 +154,30 @@ class PromptHitTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.latest_jumps, 1)
 
+    async def test_new_prompt_returns_the_hud_to_the_latest_visible_prompt(self):
+        app = PromptApp()
+        async with app.run_test(size=(100, 12)) as pilot:
+            hud = app.hud
+            messages = [ConversationMessage("user", f"prompt {i}") for i in range(30)]
+            hud.update_data(summarize_user_messages(messages), expanded=True)
+            await pilot.pause()
+            self.assertIn("prompt 29", hud.render().plain)
+            self.assertTrue(hud._scroll_by(-9))
+            await pilot.pause()
+            self.assertNotIn("prompt 29", hud.render().plain)
+            # Ordinary refreshes do not interrupt reading older prompts.
+            hud.update_data(summarize_user_messages(messages), expanded=True)
+            await pilot.pause()
+            self.assertNotIn("prompt 29", hud.render().plain)
+            messages.append(ConversationMessage("user", "newest prompt 30"))
+            hud.update_data(summarize_user_messages(messages), expanded=True)
+            await pilot.pause()
+            self.assertIn("newest prompt 30", hud.render().plain)
+            self.assertEqual(hud._scroll, hud._max_scroll)
+            await pilot.click(hud, offset=(3, hud.size.height - 3))
+            await pilot.pause()
+            self.assertEqual(app.selected[-1], "newest prompt 30")
+
     async def test_scrolled_hit_uses_visible_window(self):
         app = PromptApp()
         async with app.run_test(size=(100, 12)) as pilot:
