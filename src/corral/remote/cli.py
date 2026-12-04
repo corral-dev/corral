@@ -272,7 +272,11 @@ def _start_plugin_dependency_recovery() -> None:
         pass
 
 
-def _run_daemon_foreground(state: remote_config.RemoteState) -> int:
+def _run_daemon_foreground(
+    state: remote_config.RemoteState,
+    *,
+    bridge_socket: str | None = None,
+) -> int:
     from corral import observe, plugins
     from corral.remote.daemon import RemoteDaemon
 
@@ -284,13 +288,54 @@ def _run_daemon_foreground(state: remote_config.RemoteState) -> int:
 
     observe.install_stack_dumps()  # 活进程诊断：kill -USR1 <pid> 取全线程栈到 stacks.log。
 
-    daemon = RemoteDaemon(state)
+    daemon = RemoteDaemon(state, bridge_socket=bridge_socket)
     try:
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
         pass
-    if daemon.restart_requested:
+    if daemon.restart_requested and not bridge_socket:
         _reexec_service()
+    return EXIT_OK
+
+
+def _run_native_gateway(state: remote_config.RemoteState) -> int | None:
+    """Run the Rust Tokio gateway supervising `_worker`; return None to fall back to Python."""
+    if not state.local_enabled:
+        return None
+    if os.environ.get("CORRAL_GATEWAY_MODE", "").strip().lower() == "python":
+        return None
+    try:
+        from corral import _native
+    except ImportError:
+        return None
+    run_gateway = getattr(_native, "run_gateway", None)
+    if run_gateway is None:
+        return None
+
+    from corral import __version__, observe
+    from corral.remote.lan import effective_local_port
+
+    port = effective_local_port(state)
+    bridge_socket = remote_config.bridge_socket_path()
+    worker_argv = [
+        *_serve_argv()[:-1],
+        "_worker",
+        "--bridge-socket",
+        str(bridge_socket),
+    ]
+    remote_config.write_status_snapshot({"updated_at": time.time(), "version": __version__})
+    remote_config.write_pid()
+    observe.event("remote_gateway_started", host=state.host_name, port=port, socket=str(bridge_socket))
+    try:
+        run_gateway("0.0.0.0", int(port), str(bridge_socket), __version__, worker_argv, 30)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        remote_config.clear_pid()
+        remote_config.clear_status_snapshot()
+        with suppress(OSError):
+            bridge_socket.unlink(missing_ok=True)
+        observe.event("remote_gateway_stopped")
     return EXIT_OK
 
 
@@ -493,47 +538,54 @@ def _cmd_on(args) -> int:
         return EXIT_OK
 
     preserved_path = remote_autostart.read_installed_path_env()
-    if running and args.force:
-        remote_autostart.disable()
-        _stop_pid(running)
-        remote_config.clear_pid()
+    upgrade_locked = bool(running and args.force)
+    if upgrade_locked:
+        remote_config.write_upgrade_lock()
+    try:
+        if running and args.force:
+            remote_autostart.disable()
+            _stop_pid(running)
+            remote_config.clear_pid()
 
-    registration_error = _register_with_relay(state, args.no_relay)
-    if registration_error:
-        return _fail(registration_error, args.json, code="account_error",
-                     next_commands=[f"{_bin()} remote status --json"])
+        registration_error = _register_with_relay(state, args.no_relay)
+        if registration_error:
+            return _fail(registration_error, args.json, code="account_error",
+                         next_commands=[f"{_bin()} remote status --json"])
 
-    # Arm OS autostart before starting so a crash mid-on still comes back after reboot.
-    autostart_error = remote_autostart.enable(preserved_path=preserved_path)
+        # Arm OS autostart before starting so a crash mid-on still comes back after reboot.
+        autostart_error = remote_autostart.enable(preserved_path=preserved_path)
 
-    if args.foreground:
-        if args.json:
-            # 前台占进程时 JSON 呼叫方拿不到回包；先打一行再进主循环。
-            print(
-                _envelope(
-                    True,
-                    {
-                        "enabled": True,
-                        "wanted": True,
-                        "running": True,
-                        "autostart": remote_autostart.is_installed(),
-                        "pid": os.getpid(),
-                        "changed": True,
-                        "foreground": True,
-                        "host_name": state.host_name,
-                    },
+        if args.foreground:
+            if args.json:
+                # 前台占进程时 JSON 呼叫方拿不到回包；先打一行再进主循环。
+                print(
+                    _envelope(
+                        True,
+                        {
+                            "enabled": True,
+                            "wanted": True,
+                            "running": True,
+                            "autostart": remote_autostart.is_installed(),
+                            "pid": os.getpid(),
+                            "changed": True,
+                            "foreground": True,
+                            "host_name": state.host_name,
+                        },
+                    )
                 )
-            )
-            sys.stdout.flush()
-        elif not args.quiet:
-            _print_on_status(state, os.getpid())
-            print(t("remote.on.remembered"))
-            print(t("remote.on.foreground_hint"))
-        return _run_daemon_foreground(state)
+                sys.stdout.flush()
+            elif not args.quiet:
+                _print_on_status(state, os.getpid())
+                print(t("remote.on.remembered"))
+                print(t("remote.on.foreground_hint"))
+            return _run_daemon_foreground(state)
 
-    pid, start_error = _start_background(autostart_error)
-    if not pid:
-        return _fail(start_error, args.json)
+        pid, start_error = _start_background(autostart_error)
+        if not pid:
+            return _fail(start_error, args.json)
+    finally:
+        if upgrade_locked:
+            remote_config.clear_upgrade_lock()
 
     data = {
         "enabled": True,
@@ -645,7 +697,26 @@ def _cmd_serve(_args) -> int:
 
         shell_env.enrich_process_path()
     remote_autostart.refresh_unit_file()
+    gw_code = _run_native_gateway(state)
+    if gw_code is not None:
+        return gw_code
     return _run_daemon_foreground(state)
+
+
+def _cmd_worker(args) -> int:
+    """Internal business worker supervised by the native Rust gateway."""
+    problem = _ensure_dependencies()
+    if problem:
+        print(problem, file=sys.stderr)
+        return EXIT_ERROR
+    state = remote_config.load_state()
+    if not state.wanted:
+        return EXIT_OK
+    if remote_autostart.autostart_allowed():
+        from corral import shell_env
+
+        shell_env.enrich_process_path()
+    return _run_daemon_foreground(state, bridge_socket=args.bridge_socket)
 
 
 def _print_pairing(state, code: str, public_key: bytes, local_port: int, *, mode: str = "full") -> None:
@@ -1161,6 +1232,9 @@ def build_parser(*, include_internal: bool = False, prog: str = "corral remote")
     if include_internal:
         serve = sub.add_parser("_serve")
         serve.set_defaults(func=_cmd_serve)
+        worker = sub.add_parser("_worker")
+        worker.add_argument("--bridge-socket", required=True)
+        worker.set_defaults(func=_cmd_worker)
 
     pair = sub.add_parser("pair", help=t("remote.help.pair"))
     pair.add_argument(
@@ -1221,7 +1295,7 @@ def build_parser(*, include_internal: bool = False, prog: str = "corral remote")
 
 def main(argv: list[str], *, prog: str = "corral remote") -> int:
     parser = build_parser(
-        include_internal=argv[:1] == ["_serve"],
+        include_internal=argv[:1] in (["_serve"], ["_worker"]),
         prog=prog,
     )
     args = parser.parse_args(argv)

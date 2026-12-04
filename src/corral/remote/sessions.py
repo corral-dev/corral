@@ -1165,6 +1165,35 @@ class SessionHub:
                 pass
         return changed
 
+    def trim_for_memory_pressure(self, level: int = 2) -> bool:
+        """Actively shed rebuildable caches when the OS reports memory pressure.
+
+        Keeps actively watched sessions, pending commands, and open conversations intact.
+        """
+        with self._lock:
+            index = getattr(self, "_fulltext_index", None)
+            self._search_demanded_at = 0.0
+            self._search_catalog_needed = False
+        cleared_index = index.clear() if index is not None else False
+        cleared_catalog = self.store.search_catalog.clear()
+        trimmed = self._trim_idle_client_memory()
+        changed = cleared_index or cleared_catalog or trimmed
+        if changed:
+            gc.collect()
+            try:
+                from corral import observe
+
+                observe.event(
+                    "remote_memory_pressure_trim",
+                    level=level,
+                    index_cleared=cleared_index,
+                    catalog_cleared=cleared_catalog,
+                    idle_trimmed=trimmed,
+                )
+            except Exception:
+                pass
+        return changed
+
     def _tick_idle_reclamation(self, now: float) -> None:
         self._maybe_evict_idle_search(now)
         if self._has_active_clients():

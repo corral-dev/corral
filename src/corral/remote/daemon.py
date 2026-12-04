@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import signal
 import subprocess
+import sys
 import time
 
 from corral import __version__, observe, updater
@@ -20,6 +22,7 @@ from corral.remote.mdns import MdnsAdvertiser
 from corral.remote.push import PushNotifier
 from corral.remote.service import RemoteService
 from corral.remote.sessions import SessionHub, default_title_spawn_fn
+from corral.remote.transport.bridge import BridgeTransport
 from corral.remote.transport.local import LocalServer
 from corral.remote.transport.relay import RelayClient
 
@@ -28,15 +31,40 @@ _LOCAL_HINTS_TTL = 60.0
 _STATUS_HEARTBEAT_INTERVAL = 15.0
 _TRANSPORT_RETRY_SECONDS = 1.0
 _TRANSPORT_RETRY_MAX_SECONDS = 30.0
+_MEMORY_PRESSURE_CHECK_INTERVAL = 10.0
+_MEMORY_PRESSURE_TRIM_COOLDOWN = 30.0
 # Package managers replace the install over several seconds; restart only after
 # two consecutive replaced readings and a successful import probe of the new one.
 _INSTALL_CHECK_INTERVAL = 10.0
 _INSTALL_PROBE_TIMEOUT = 30.0
 
 
+def _macos_vm_pressure_level() -> int:
+    """Return macOS memory pressure level (1=normal, 2=warn, 4=critical) with zero forks."""
+    if sys.platform != "darwin":
+        return 1
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        val = ctypes.c_int(1)
+        size = ctypes.c_size_t(ctypes.sizeof(val))
+        rc = libc.sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level",
+            ctypes.byref(val),
+            ctypes.byref(size),
+            None,
+            0,
+        )
+        return int(val.value) if rc == 0 else 1
+    except Exception:
+        return 1
+
+
 class RemoteDaemon:
-    def __init__(self, state: remote_config.RemoteState) -> None:
+    _bridge_socket: str | None = None
+
+    def __init__(self, state: remote_config.RemoteState, *, bridge_socket: str | None = None) -> None:
         self.state = state
+        self._bridge_socket = bridge_socket
         #: Set when the install was upgraded underneath; the caller re-execs.
         self.restart_requested = False
         self.static_private = remote_config.load_or_create_identity()
@@ -44,7 +72,15 @@ class RemoteDaemon:
         self.service = RemoteService(self.hub)
         self.service.plugins_hub.start_index_watcher()
         self.relay = RelayClient(self.service, state, self.static_private) if state.relay_enabled else None
-        self.local = LocalServer(self.service, state, self.static_private) if state.local_enabled else None
+        if bridge_socket:
+            self.local = BridgeTransport(
+                self.service,
+                state,
+                self.static_private,
+                bridge_socket=bridge_socket,
+            )
+        else:
+            self.local = LocalServer(self.service, state, self.static_private) if state.local_enabled else None
         self.mdns = (
             MdnsAdvertiser(
                 state.host_id,
@@ -81,8 +117,9 @@ class RemoteDaemon:
         from corral.remote.model_switch import warm_model_catalogs
 
         warm_model_catalogs()
-        remote_config.write_pid()
-        observe.event("remote_started", host=self.state.host_name)
+        if not self._bridge_socket:
+            remote_config.write_pid()
+        observe.event("remote_started", host=self.state.host_name, worker=bool(self._bridge_socket))
 
         # The first scan can take tens of seconds on a loaded machine. Open the
         # LAN listener and the relay first so clients connect at once; the hub
@@ -103,6 +140,7 @@ class RemoteDaemon:
         await asyncio.to_thread(self.hub.start)
         tasks.append(asyncio.create_task(self._reconcile_loop(stop)))
         tasks.append(asyncio.create_task(self._install_watch_loop(stop)))
+        tasks.append(asyncio.create_task(self._memory_pressure_loop(stop)))
         try:
             await stop.wait()
             # 局域网若宣称开启却监听失败，给用户一个看得见的事件（进程不退出，中继仍可用）
@@ -116,9 +154,10 @@ class RemoteDaemon:
                 await asyncio.to_thread(self.mdns.stop)
             await asyncio.to_thread(self.service.stop)
             await asyncio.to_thread(self.hub.stop)
-            remote_config.clear_pid()
-            remote_config.clear_status_snapshot()
-            observe.event("remote_stopped")
+            if not self._bridge_socket:
+                remote_config.clear_pid()
+                remote_config.clear_status_snapshot()
+            observe.event("remote_stopped", worker=bool(self._bridge_socket))
 
     async def _supervise_transport(self, name: str, run, stop: asyncio.Event) -> None:
         """Restart an unexpectedly exited transport while the host is enabled."""
@@ -175,6 +214,9 @@ class RemoteDaemon:
                 await asyncio.wait_for(stop.wait(), timeout=_INSTALL_CHECK_INTERVAL)
             if stop.is_set():
                 return
+            if remote_config.is_upgrade_in_progress():
+                replaced_before = False
+                continue
             try:
                 replaced = await asyncio.to_thread(updater.install_replaced)
                 if replaced and replaced_before and await asyncio.to_thread(self._new_install_ready):
@@ -188,6 +230,23 @@ class RemoteDaemon:
             except Exception:
                 replaced = False
             replaced_before = replaced
+
+    async def _memory_pressure_loop(self, stop: asyncio.Event) -> None:
+        """Trim rebuildable caches when macOS reports WARN/CRITICAL memory pressure."""
+        last_trim = 0.0
+        while not stop.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=_MEMORY_PRESSURE_CHECK_INTERVAL)
+            if stop.is_set():
+                return
+            try:
+                level = _macos_vm_pressure_level()
+                now = time.monotonic()
+                if level >= 2 and (now - last_trim) >= _MEMORY_PRESSURE_TRIM_COOLDOWN:
+                    last_trim = now
+                    await asyncio.to_thread(self.hub.trim_for_memory_pressure, level)
+            except Exception:
+                pass
 
     @staticmethod
     def _new_install_ready() -> bool:

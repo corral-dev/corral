@@ -18,6 +18,7 @@
 - [加密与身份](#加密与身份)
 - [安全边界](#安全边界)
 - [连接策略](#连接策略) · [Same-machine and LAN connections never drop](#same-machine-and-lan-connections-never-drop-owner-requirement-2026-10-05)
+- [Remote gateway architecture (Rust Tokio gateway + Python worker)](design/REMOTE_GATEWAY_ARCHITECTURE_DESIGN.md): two-process high-availability host gateway, UDS bridge, `/healthz`, memory-pressure trimming, upgrade coordination, and Mac local auto-recovery.
 - [Session-open path: per-session locks and bounded read dispatch](#session-open-path-per-session-locks-and-bounded-read-dispatch-2026-10-25)
 - [踩坑](#踩坑)
 - [验证](#验证)

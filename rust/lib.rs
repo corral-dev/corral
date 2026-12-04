@@ -8,6 +8,8 @@
 //! Rust 侧要先解析成中间对象树再逐节点转换，等于把同一份数据构建两遍。
 //! 不要再加回来，详见 docs/PERFORMANCE_KNOWLEDGE_BASE.md。
 
+mod gateway;
+
 use pyo3::prelude::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -328,9 +330,33 @@ fn parse_ansi_rows(py: Python<'_>, text: &str, width: usize, height: usize) -> V
     })
 }
 
+#[pyfunction]
+#[pyo3(signature = (listen_host, local_port, bridge_socket, version, worker_argv, worker_heartbeat_timeout_secs=30))]
+fn run_gateway(
+    py: Python<'_>,
+    listen_host: String,
+    local_port: u16,
+    bridge_socket: String,
+    version: String,
+    worker_argv: Vec<String>,
+    worker_heartbeat_timeout_secs: u64,
+) -> PyResult<()> {
+    let config = gateway::GatewayConfig {
+        listen_host,
+        local_port,
+        bridge_socket: std::path::PathBuf::from(bridge_socket),
+        version,
+        worker_argv,
+        worker_heartbeat_timeout_secs,
+    };
+    py.allow_threads(|| gateway::run_gateway_blocking(config))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(parse_ansi_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(run_gateway, module)?)?;
     module.add("ACCELERATOR_VERSION", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

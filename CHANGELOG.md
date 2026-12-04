@@ -6,6 +6,22 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.17
+
+### English
+
+- Isolate the local remote listener into a native Rust Tokio gateway process supervising the Python business worker over a Unix domain socket, keeping WebSocket keepalives, `/healthz`, and loopback channel admission responsive during memory pressure, GC pauses, or worker restarts.
+- Add macOS memory-pressure cache trimming in the remote worker and coordinate explicit upgrade restarts to avoid concurrent self-restart races.
+
+### 简体中文
+
+- 将本机远程监听拆分为独立常驻的原生 Rust Tokio 网关进程与可独立重启的 Python 业务工作进程（经 Unix Domain Socket 桥接），在内存紧张、GC 停顿或工作进程重启时仍保持心跳、`/healthz` 探活与本机回环连接可用。
+- 为远程服务增加 macOS 内存压力感知的缓存主动释放，并协调显式升级重启锁，消除升级时双重启竞态。
+
+## 1.0.16
+
+Not published. Its changes ship in 1.0.17.
+
 ## 1.0.15
 
 ### English

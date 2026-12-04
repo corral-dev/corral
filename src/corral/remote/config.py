@@ -36,6 +36,8 @@ _ACCOUNT_FILENAME = "account.json"
 _PAIRING_FILENAME = "pairing.json"
 _PID_FILENAME = "remote.pid"
 _STATUS_FILENAME = "remote-status.json"
+_BRIDGE_SOCKET_FILENAME = "remote-bridge.sock"
+_UPGRADE_LOCK_FILENAME = "remote-upgrade.lock"
 
 # 必须是 RLock：load_state 持锁时会再进 load_or_create_identity / host_key，
 # 普通 Lock 在空状态目录（测试、首次启动）会死锁。
@@ -117,6 +119,54 @@ def pid_path() -> Path:
 
 def status_snapshot_path() -> Path:
     return remote_dir() / _STATUS_FILENAME
+
+
+def bridge_socket_path() -> Path:
+    return remote_dir() / _BRIDGE_SOCKET_FILENAME
+
+
+def upgrade_lock_path() -> Path:
+    return remote_dir() / _UPGRADE_LOCK_FILENAME
+
+
+def write_upgrade_lock() -> None:
+    """Signal that an explicit CLI/Mac upgrade is restarting the remote service."""
+    path = upgrade_lock_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+        _atomic_write_bytes(path, payload, 0o600)
+    except OSError:
+        pass
+
+
+def clear_upgrade_lock() -> None:
+    try:
+        upgrade_lock_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def is_upgrade_in_progress(max_age_seconds: float = 300.0) -> bool:
+    """Return True while a fresh explicit upgrade lock exists."""
+    path = upgrade_lock_path()
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        ts = float(data.get("ts") or 0.0)
+        if ts > 0 and (time.time() - ts) < max_age_seconds:
+            return True
+    except Exception:
+        pass
+    try:
+        age = time.time() - path.stat().st_mtime
+        if age < max_age_seconds:
+            return True
+    except OSError:
+        pass
+    clear_upgrade_lock()
+    return False
 
 
 def write_status_snapshot(payload: dict) -> None:

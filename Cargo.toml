@@ -1,6 +1,6 @@
 [package]
 name = "corral-native"
-version = "1.0.15"
+version = "1.0.17"
 edition = "2021"
 build = "rust/build.rs"
 description = "Native hot-path accelerator for corral"
@@ -16,6 +16,10 @@ path = "rust/lib.rs"
 [dependencies]
 pyo3 = { version = "0.23", features = ["abi3-py310", "extension-module"] }
 unicode-width = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "process", "macros"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.2"
 
 [profile.release]
 lto = "thin"
