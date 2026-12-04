@@ -84,6 +84,8 @@ _CONVERSATION_INTERVAL = 1.0  # 实时会话的富消息轮询周期（空闲）
 _CONVERSATION_ACTIVE_INTERVAL = 0.25  # 正在处理或等回复时收紧，不改画面周期
 _HOST_WIDTH = 120            # 新建托管会话的默认窗口宽度（按桌面常见宽度，手机横向平移）
 _HOST_HEIGHT = 40
+_PI_SWITCH_TIMEOUT = 8.0
+_PI_SWITCH_POLL = 0.08
 # A switch that needs extra launch argv must not report success when a live
 # pane would be reused instead: that pane keeps the old model/effort selection.
 _SWITCH_NOT_APPLIED = (
@@ -2437,6 +2439,192 @@ class SessionHub:
             current_effort=current_effort,
         )
 
+    def _set_claude_model_live(
+        self, canonical: str, session: dict, runtime, *, model: str | None, effort: str | None,
+    ) -> dict:
+        from corral.remote.claude_model_switch import select_session_setting
+        from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import record_switch_override
+
+        name = str(session.get("keepalive_name") or "")
+        if not name:
+            raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+        with self._restart_lock_for(canonical), embed.input_transaction(name, require_process_lock=True):
+            latest = self.require_session(canonical)
+            if (str(latest.get("keepalive_name") or "") != name
+                    or str(latest.get("attention_kind") or "none") == "working"
+                    or embed.pane_liveness(name) != "alive"):
+                raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+            selected_model, selected_effort = resolve_session_model(latest)
+            for setting, requested in (("model", model), ("effort", effort)):
+                if requested is None:
+                    continue
+                raw_screen = embed.capture(name, 0, 0)
+                if not raw_screen or _blocked_input_cause(raw_screen):
+                    raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+                self._model_switch_composer(runtime, name)
+                if not select_session_setting(
+                    setting, requested,
+                    capture=lambda: _plain_pane_text(embed.capture(name, 0, 0)),
+                    paste=lambda text: embed.paste_detailed(name, text).ok,
+                    send_key=lambda key: embed.send_key_detailed(name, key).ok,
+                ):
+                    raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                if setting == "model":
+                    selected_model = requested
+                else:
+                    selected_effort = requested
+                record_switch_override(latest, model=selected_model, effort=selected_effort)
+        return {"ok": True, "model": selected_model, "reasoning_level": selected_effort}
+
+    @staticmethod
+    def _model_switch_composer(runtime, name: str) -> str:
+        """Return an empty native composer, refusing drafts and unreadable screens."""
+        from corral.control_worker import _composer_region_text
+
+        try:
+            region = _composer_region_text(runtime, name)
+        except Exception:  # noqa: BLE001 - unreadable is not proof of an empty composer
+            region = None
+        if region is None:
+            raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+        # The adapter has already removed the surrounding chrome. Strip only
+        # known prompt markers, not punctuation: `!!!` can be a real draft.
+        rows = region.splitlines()
+        markers = {"claude": "❯", "codex": "›", "cursor": "→", "antigravity": ">", "opencode": "┃"}
+        marker = markers.get(runtime.id, "")
+        if marker:
+            rows = [line.lstrip().removeprefix(marker) for line in rows]
+        content = "\n".join(rows).strip()
+        placeholders = (
+            "Ask anything", "Ask Codex to do anything", "Add a follow-up",
+            "Plan, search, build anything",
+        )
+        if content in placeholders or (
+            runtime.id == "antigravity"
+            and content.startswith(("Accept-edits mode:", "Plan mode:"))
+        ):
+            content = ""
+        if content:
+            raise ActionError("unavailable", t("remote.err.model_switch_draft"))
+        return region
+
+    @staticmethod
+    def _pi_scoped_selector(name: str, requested: str, *, selected: bool) -> bool:
+        """Recognize only Pi's selector for this exact provider/model reference."""
+        if "/" not in requested:
+            return False
+        provider, model = requested.split("/", 1)
+        screen = _plain_pane_text(embed.capture(name, 0, 0))
+        if "tab scope (all/scoped)" not in screen.lower():
+            return False
+        if not re.search(rf"(?m)^\s*>\s*{re.escape(requested)}\s*$", screen):
+            return False
+        if not selected:
+            return True
+        return bool(re.search(
+            rf"(?m)^\s*→\s*(?:✓\s*)?{re.escape(model)}(?:\s+\([^\n]*\))?\s+"
+            rf"\[{re.escape(provider)}\](?:\s+·\s+default)?\s*$",
+            screen,
+        ))
+
+    def _set_pi_model_live(
+        self, canonical: str, runtime, name: str,
+        *, model: str | None, effort: str | None,
+    ) -> dict:
+        """Send one Pi command at a time and confirm native persisted selection."""
+        from sesskit import load_session_model
+
+        from corral.remote.composer_completions import resolve_session_model
+        from corral.remote.model_switch import normalize_runtime_selection
+
+        commands = [("model", model), ("effort", effort)]
+        with self._restart_lock_for(canonical), embed.input_transaction(name, require_process_lock=True):
+            latest = self.store.find_session(canonical)
+            if not latest or str(latest.get("keepalive_name") or "") != name:
+                raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+            if str(latest.get("attention_kind") or "none") == "working":
+                raise ActionError(
+                    "unavailable", "Wait for the current turn to finish before switching model or effort.",
+                )
+            if embed.pane_liveness(name) != "alive":
+                raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+            self._model_switch_composer(runtime, name)
+            for kind, requested in commands:
+                if not requested:
+                    continue
+                path = str(latest.get("path") or "")
+                try:
+                    before = os.stat(path)
+                    before_sig = (before.st_mtime_ns, before.st_size)
+                except OSError:
+                    raise ActionError("unavailable", t("remote.err.model_switch_not_ready")) from None
+                previous = load_session_model(latest)
+                if kind == "effort" and previous.reasoning_level == requested:
+                    screen = _plain_pane_text(embed.capture(name, 0, 0))
+                    if re.search(rf"[•·]\s*{re.escape(requested)}\s*$", screen.rstrip(), re.IGNORECASE):
+                        continue
+                previous_id = previous.model_record_id if kind == "model" else previous.reasoning_record_id
+                command = f"/model {requested}" if kind == "model" else f"/thinking {requested}"
+                pasted = embed.paste_detailed(name, command)
+                if not pasted.ok:
+                    raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                submitted = embed.send_key_detailed(name, "Enter")
+                if not submitted.ok:
+                    raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                deadline = time.monotonic() + _PI_SWITCH_TIMEOUT
+                confirmed = False
+                checked_sig = before_sig
+                selector_opened = False
+                selector_submitted = False
+                while time.monotonic() < deadline:
+                    try:
+                        after = os.stat(path)
+                        after_sig = (after.st_mtime_ns, after.st_size)
+                    except OSError:
+                        after_sig = checked_sig
+                    if after_sig != checked_sig:
+                        checked_sig = after_sig
+                        native = load_session_model(latest)
+                        if kind == "model":
+                            actual = native.model
+                            if native.provider and actual:
+                                actual = f"{native.provider}/{actual}"
+                            record_id = native.model_record_id
+                        else:
+                            actual, record_id = native.reasoning_level, native.reasoning_record_id
+                        if actual == requested and record_id and record_id != previous_id:
+                            confirmed = True
+                            break
+                    if kind == "model" and not selector_submitted:
+                        if not selector_opened and self._pi_scoped_selector(name, requested, selected=False):
+                            if not embed.send_key_detailed(name, "Tab").ok:
+                                raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                            selector_opened = True
+                        elif selector_opened and self._pi_scoped_selector(name, requested, selected=True):
+                            if not embed.send_key_detailed(name, "Enter").ok:
+                                raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                            selector_submitted = True
+                    if embed.pane_liveness(name) == "dead":
+                        break
+                    time.sleep(_PI_SWITCH_POLL)
+                if not confirmed:
+                    raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+                # The record can precede the native handler finishing. Do not
+                # place the next command into a still-owned editor.
+                while time.monotonic() < deadline:
+                    try:
+                        self._model_switch_composer(runtime, name)
+                        break
+                    except ActionError:
+                        time.sleep(_PI_SWITCH_POLL)
+                else:
+                    raise ActionError("unavailable", t("remote.err.model_switch_unconfirmed"))
+            current_model, current_effort = normalize_runtime_selection(
+                "pi", *resolve_session_model(latest, include_override=False),
+            )
+        return {"ok": True, "model": current_model, "reasoning_level": current_effort}
+
     def set_session_model(
         self,
         key: str,
@@ -2447,8 +2635,8 @@ class SessionHub:
     ) -> dict:
         from corral.remote.composer_completions import resolve_session_model
         from corral.remote.model_switch import (
-            build_live_slash_commands,
             build_resume_extra_argv,
+            get_adapter,
             normalize_runtime_selection,
             record_switch_override,
             validate_switch_value,
@@ -2468,15 +2656,14 @@ class SessionHub:
         runtime = self._runtime_of(session)
         if runtime.id not in ACTIVE_RUNTIME_IDS:
             raise ActionError("usage_error", t("remote.err.restart_not_supported"))
+        adapter = get_adapter(runtime.id)
+        if (adapter is None or (clean_model is not None and not adapter.supports_model_switch)
+                or (clean_effort is not None and not adapter.supports_effort_switch)):
+            raise ActionError("usage_error", t("remote.err.model_switch_unsupported"))
 
         canonical = session_key(session)
-        raw_current_model, raw_current_effort = resolve_session_model(session)
-        current_model, current_effort = normalize_runtime_selection(
-            runtime.id, raw_current_model, raw_current_effort
-        )
-        target_model = clean_model if clean_model is not None else current_model
-        target_effort = clean_effort if clean_effort is not None else current_effort
-
+        if runtime.id == "claude":
+            return self._set_claude_model_live(canonical, session, runtime, model=clean_model, effort=clean_effort)
         attention = str(session.get("attention_kind") or "none")
         if attention == "working":
             raise ActionError(
@@ -2485,48 +2672,53 @@ class SessionHub:
             )
 
         name = str(session.get("keepalive_name") or "")
-        is_hosted_alive = bool(name and embed.pane_liveness(name) == "alive")
-        slash_cmds = (
-            build_live_slash_commands(runtime.id, model=clean_model, effort=clean_effort)
-            if is_hosted_alive
-            else None
-        )
-        if slash_cmds:
-            for idx, cmd in enumerate(slash_cmds):
-                if idx > 0:
-                    time.sleep(0.25)
-                if not embed.paste(name, cmd):
-                    raise ActionError("unavailable", t("remote.err.send_failed"))
-                time.sleep(0.05)
-                if not embed.send_key(name, "Enter"):
-                    raise ActionError("unavailable", t("remote.err.send_failed"))
-        else:
-            extra_argv = build_resume_extra_argv(
-                runtime.id,
-                model=target_model,
-                effort=target_effort,
-                changed_model=clean_model,
-                changed_effort=clean_effort,
+        state = embed.pane_liveness(name) if name else "dead"
+        if state == "unknown":
+            raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+        is_hosted_alive = state == "alive"
+        if runtime.id == "pi":
+            normalized_model, normalized_effort = normalize_runtime_selection(runtime.id, clean_model, clean_effort)
+            if normalized_model:
+                provider, _, model_id = normalized_model.partition("/")
+                if not provider or not model_id:
+                    raise ActionError("usage_error", "Select a Pi model with its provider from the model list.")
+            if not is_hosted_alive:
+                with self._restart_lock_for(canonical), _resume_process_lock(canonical):
+                    self._resume_locked(canonical, osc_report=osc_report)
+                session = self.require_session(canonical)
+                name = str(session.get("keepalive_name") or "")
+                if not name:
+                    raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+                self._wait_pane_settled(name)
+            return self._set_pi_model_live(
+                canonical, runtime, name, model=normalized_model, effort=normalized_effort,
             )
-            if not extra_argv:
-                raise ActionError(
-                    "usage_error",
-                    f"{runtime.display_name} does not support switching this parameter.",
-                )
-            with self._restart_lock_for(canonical):
-                if is_hosted_alive:
-                    self._restart_locked(
-                        canonical,
-                        runtime.id,
-                        osc_report=osc_report,
-                        extra_argv=extra_argv,
-                    )
-                else:
+        current_model, current_effort = normalize_runtime_selection(runtime.id, *resolve_session_model(session))
+        target_model = clean_model if clean_model is not None else current_model
+        target_effort = clean_effort if clean_effort is not None else current_effort
+        extra_argv = build_resume_extra_argv(
+            runtime.id,
+            model=target_model,
+            effort=target_effort,
+            changed_model=clean_model,
+            changed_effort=clean_effort,
+        )
+        if not extra_argv:
+            raise ActionError("usage_error", t("remote.err.model_switch_unsupported"))
+        with self._restart_lock_for(canonical):
+            if is_hosted_alive:
+                with embed.input_transaction(name, require_process_lock=True):
+                    latest = self.store.find_session(canonical)
+                    if (not latest or str(latest.get("keepalive_name") or "") != name
+                            or str(latest.get("attention_kind") or "none") == "working"
+                            or embed.pane_liveness(name) != "alive"):
+                        raise ActionError("unavailable", t("remote.err.model_switch_not_ready"))
+                    self._model_switch_composer(runtime, name)
+                    self._restart_locked(canonical, runtime.id, osc_report=osc_report, extra_argv=extra_argv)
+            else:
+                with _resume_process_lock(canonical):
                     self._resume_locked(
-                        canonical,
-                        osc_report=osc_report,
-                        extra_argv=extra_argv,
-                        require_extra_argv=True,
+                        canonical, osc_report=osc_report, extra_argv=extra_argv, require_extra_argv=True,
                     )
 
         record_switch_override(session, model=target_model, effort=target_effort)
@@ -4486,19 +4678,24 @@ class SessionHub:
         return key in (getattr(layout, "pinned_session_keys", {}) or {})
 
     def stop_session(self, key: str) -> None:
-        session = self.require_session(key)
-        canonical = session_key(session)
-        name = str(session.get("keepalive_name") or "")
-        if not name:
-            raise ActionError("unavailable", t("remote.err.session_not_running"))
-        keepalive.kill(name)
-        self.store.mark_hosted(canonical, None)
-        self._clear_live_session(canonical)
-        self._sync_opencode_live_watches()
+        canonical = session_key(self.require_session(key))
+        with self._restart_lock_for(canonical):
+            session = self.require_session(canonical)
+            name = str(session.get("keepalive_name") or "")
+            if not name:
+                raise ActionError("unavailable", t("remote.err.session_not_running"))
+            keepalive.kill(name)
+            self.store.mark_hosted(canonical, None)
+            self._clear_live_session(canonical)
+            self._sync_opencode_live_watches()
 
     def delete_session(self, key: str) -> None:
-        session = self.require_session(key)
-        canonical = session_key(session)
+        canonical = session_key(self.require_session(key))
+        with self._restart_lock_for(canonical):
+            self._delete_session_locked(key, canonical)
+
+    def _delete_session_locked(self, key: str, canonical: str) -> None:
+        session = self.require_session(canonical)
         runtime = self._runtime_of(session)
         name = str(session.get("keepalive_name") or "")
         self.store.mark_deleted(canonical)

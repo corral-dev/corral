@@ -385,6 +385,7 @@ class RemoteStatusRelayOnlineTests(unittest.TestCase):
             devices=[],
         )
         snapshot = {
+            "version": "1.0.15",
             "relay_online": False,
             "relay_connected_at": None,
             "relay_error": "连接被重置",
@@ -403,6 +404,7 @@ class RemoteStatusRelayOnlineTests(unittest.TestCase):
             with redirect_stdout(buf):
                 code = remote_cli._cmd_status(args)
         self.assertEqual(code, 0)
+        self.assertIn('"version": "1.0.15"', buf.getvalue())
         self.assertIn('"relay_online": false', buf.getvalue())
         self.assertIn("连接被重置", buf.getvalue())
 

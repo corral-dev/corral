@@ -712,15 +712,17 @@ def cmd_submit(args, registry, *, session: dict | None = None) -> dict:
     existing = store.find(key)
     if existing is not None:
         saved = store.get(existing["run_id"], private=True)
-        saved_ref = saved["spec"].get("session_ref")
-        retry_ref = args.target
-        if saved_ref and args.target != saved_ref and ":" in str(args.target or ""):
-            from corral.corral_id import derive_corral_id, normalize_corral_id
+        from corral.corral_id import equivalent_session_refs
 
-            rt, _, ident = str(args.target).partition(":")
-            if derive_corral_id(rt, ident) == saved_ref or normalize_corral_id(args.target) == saved_ref:
-                retry_ref = saved_ref
         saved_spec = saved["spec"]
+        saved_ref = saved_spec.get("session_ref")
+        retry_ref = saved_ref if equivalent_session_refs(args.target, saved_ref) else args.target
+        saved_sender = saved_spec.get("from_agent")
+        if equivalent_session_refs(from_agent, saved_sender):
+            from_agent = saved_sender
+        saved_detected = (saved_spec.get("caller") or {}).get("detected_sender")
+        if detected_sender is not None and equivalent_session_refs(detected_sender, saved_detected):
+            caller = {**caller, "detected_sender": saved_detected}
         # The wire envelope is immutable across upgrades, even if the footer
         # template has since changed. A saved raw-prompt digest and matching
         # sender/footer policy let an identical retry retain the original wire.

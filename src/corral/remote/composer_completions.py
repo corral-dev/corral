@@ -217,14 +217,12 @@ def _list_workspace_files_uncached(cwd: str) -> list[str]:
             timeout=1.5,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout:
-            items = [
+        if proc.returncode == 0:
+            return [
                 part.decode("utf-8", errors="replace")
                 for part in proc.stdout.split(b"\x00")
                 if part
-            ]
-            if items:
-                return items[:_MAX_INDEXED_FILES]
+            ][:_MAX_INDEXED_FILES]
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -309,15 +307,18 @@ def _file_sig(path: str) -> tuple[int, int] | None:
         return None
 
 
-def resolve_session_model(raw_session: dict[str, Any] | None) -> tuple[str | None, str | None]:
-    """Cached wrapper over ``sesskit.load_session_model`` with recent switch override."""
+def resolve_session_model(
+    raw_session: dict[str, Any] | None, *, include_override: bool = True,
+) -> tuple[str | None, str | None]:
+    """Cached native selection; optionally include a recent host-side override."""
     if not isinstance(raw_session, dict):
         return (None, None)
     from corral.remote.model_switch import get_switch_override
 
-    override = get_switch_override(raw_session)
-    if override is not None:
-        return override
+    if include_override:
+        override = get_switch_override(raw_session)
+        if override is not None:
+            return override
     path = str(raw_session.get("path") or "")
     sid = str(raw_session.get("id") or "")
     cache_key = (str(raw_session.get("source") or ""), f"{path}#{sid}")
@@ -333,8 +334,12 @@ def resolve_session_model(raw_session: dict[str, Any] | None) -> tuple[str | Non
     info = load_session_model(raw_session)
     model = info.model
     effort = info.reasoning_level
+    runtime = str(raw_session.get("source") or "").strip().lower()
+    provider = getattr(info, "provider", None)
+    if runtime == "pi" and model and provider:
+        model = f"{provider}/{model}"
     if (
-        str(raw_session.get("source") or "").strip().lower() == "antigravity"
+        runtime == "antigravity"
         and isinstance(model, str)
         and effort is None
     ):

@@ -1615,39 +1615,28 @@ class GridToTextTests(unittest.TestCase):
 class ControlChannelIntegrationTests(unittest.TestCase):
     """真 tmux 上的控制通道端到端：命令下发、%output 事件、copy-mode、主题注入、死亡检测。
 
-    用独立 socket（corral-test-ctl），与 corral-keepalive 上的真实会话完全隔离；
-    通过 patch keepalive._BASE_ARGV 让 embed 的全部 tmux 调用指向测试 socket。
+    Every test uses its own socket and shell, independent of the host's tmux
+    configuration, interactive profile, and live sessions.
     """
 
-    SOCKET = "corral-test-ctl"
     SESSION = "ctl-it"
 
-    @classmethod
-    def setUpClass(cls):
-        subprocess.run(["tmux", "-L", cls.SOCKET, "kill-server"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
     def setUp(self):
-        subprocess.run(["tmux", "-L", self.SOCKET, "kill-server"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["tmux", "-L", self.SOCKET, "new-session", "-d",
-                        "-s", self.SESSION, "-x", "100", "-y", "30"],
+        self.SOCKET = f"corral-test-ctl-{os.getpid()}-{os.urandom(4).hex()}"
+        tmux = ("tmux", "-L", self.SOCKET, "-f", "/dev/null")
+        self.addCleanup(subprocess.run, [*tmux, "kill-server"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([*tmux, "new-session", "-d", "-s", self.SESSION, "-x", "100", "-y", "30",
+                        "env", "ENV=/dev/null", "PS1=corral-ci-ready> ", "/bin/sh", "-i"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        patcher = mock.patch.object(embed.keepalive, "_BASE_ARGV",
-                                    ("tmux", "-L", self.SOCKET))
+        patcher = mock.patch.object(embed.keepalive, "_BASE_ARGV", tmux)
         patcher.start()
         self.addCleanup(patcher.stop)
-        argv_patcher = mock.patch.object(
-            embed.keepalive, "tmux_argv", lambda name=None: ("tmux", "-L", self.SOCKET),
-        )
+        argv_patcher = mock.patch.object(embed.keepalive, "tmux_argv", return_value=tmux)
         argv_patcher.start()
         self.addCleanup(argv_patcher.stop)
         self.addCleanup(embed.close_channel)
-        time.sleep(0.3)  # 等 shell 就绪，避免首批按键被 init 吃掉
-
-    def tearDown(self):
-        subprocess.run(["tmux", "-L", self.SOCKET, "kill-server"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._wait_text("corral-ci-ready>")
 
     def _capture(self) -> str:
         return embed.capture(self.SESSION) or ""

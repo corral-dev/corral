@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from corral.remote import composer_completions as cc
 
@@ -55,6 +57,15 @@ class ComposerCompletionsTests(unittest.TestCase):
             self.assertEqual(paths[0], "cli/src/skill_invocation.py")
             self.assertIn("cli/tests/test_skill_invocation.py", paths)
             self.assertFalse(any("node_modules" in p for p in paths))
+
+    def test_empty_git_listing_never_falls_back_to_ignored_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ignored-output.txt").write_text("fixture", encoding="utf-8")
+            empty_listing = subprocess.CompletedProcess(["git", "ls-files"], 0, stdout=b"")
+            with patch.object(cc.subprocess, "run", return_value=empty_listing) as git:
+                self.assertEqual(cc.list_workspace_files(str(root), query="ignored"), [])
+            self.assertIn("--exclude-standard", git.call_args.args[0])
 
     def test_resolve_session_model_uses_sesskit_and_caches(self) -> None:
         with tempfile.TemporaryDirectory() as td:

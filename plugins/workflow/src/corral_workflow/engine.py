@@ -895,7 +895,7 @@ class WorkflowEngine:
         self,
         wf_id: str,
         step_key: str | None,
-        input_hash: str,
+        input_hash: str | None,
     ) -> dict[str, Any] | None:
         """Return a completed checkpoint only when inputs match and no upstream step was invalidated.
 
@@ -1001,9 +1001,11 @@ class WorkflowEngine:
         digest = node.get("gate_detail_hash")
         if digest:
             return "match" if digest == _gate_detail_digest(kind, detail) else "different"
-        if note == detail:
+        # Exactly 200 characters may itself be a truncated older prompt, even
+        # when the current prompt has precisely that length.
+        if note == detail and len(note) < 200:
             return "match"
-        if detail[:200] == note:
+        if len(note) >= 200 and detail[:200] == note[:200]:
             return "unprovable"
         return "different"
 
@@ -1081,14 +1083,11 @@ class WorkflowEngine:
             message,
             EXIT_CONFLICT,
             hint=(
-                f"The recorded {kind_label} cannot be matched to this script safely. "
-                "Resume the saved script snapshot with --use-saved-script, or give that gate an "
-                "explicit step_key equal to its recorded key so it binds the same node."
+                f"The recorded {kind_label} cannot be matched safely. Inspect the workflow graph and "
+                "saved script; restore the original inputs if known. Preserve ambiguous records "
+                "for review rather than clearing or reusing their decisions."
             ),
-            next_commands=[
-                f"{self._corral_bin} workflow resume {ctx.wf_id} --use-saved-script",
-                f"{self._corral_bin} workflow graph {ctx.wf_id}",
-            ],
+            next_commands=[f"{self._corral_bin} workflow graph {ctx.wf_id}"],
             context={"wf_id": ctx.wf_id, "kind": kind, **context},
         )
 
@@ -1100,18 +1099,12 @@ class WorkflowEngine:
         detail: str,
         deterministic_key: str,
     ) -> dict[str, Any] | None:
-        """Bind a gate persisted before deterministic keys to this invocation.
+        """Refuse an implicit gate when a legacy candidate has unproven origin.
 
-        Pre-change gates are adopted oldest-first: a replay reaches their original
-        occurrences in allocation order, so the first unbound gate with the same
-        content is the only provable match. Adoption is refused before anything is
-        written when the recorded history cannot prove that order: a newly created
-        gate of the same content may not precede an unbound pre-change gate, and a
-        paused pre-change gate that no invocation can bind fails closed instead of
-        letting a different gate consume its approval. Nodes that this replay has
-        already bound to an explicit key, or whose key the source names explicitly,
-        are never implicit candidates. A pre-change note that keeps only a truncated
-        prompt is not usable as identity and fails closed.
+        The pre-change key shape is shared by implicit and explicit keys. Python
+        may calculate or alias an explicit call, so source scanning and occurrence
+        order cannot prove that an origin-less candidate belongs to this gate.
+        Preserve ambiguous records rather than transferring their decisions.
         """
         ctx = self._require_ctx()
         identity = ctx.gate_identity
@@ -1206,23 +1199,18 @@ class WorkflowEngine:
                     },
                 )
         candidate = matches[0]
-        legacy_key = str(candidate.get("step_key") or "")
-        node = self.store.adopt_legacy_gate_key(
-            ctx.wf_id,
-            candidate["node_id"],
-            legacy_key=legacy_key,
-            step_key=deterministic_key,
-            actor=self._actor,
+        self._raise_gate_conflict(
+            kind=kind,
+            message=(
+                f"Workflow '{ctx.wf_id}' cannot prove whether legacy gate {candidate['node_id']} "
+                f"({candidate.get('step_key')}) belongs to this implicit occurrence."
+            ),
+            context={
+                "reason": "legacy_gate_origin_unprovable",
+                "legacy_gate": {"node_id": candidate["node_id"], "step_key": candidate.get("step_key")},
+                "current_gate": {"role": role, "step_key": deterministic_key},
+            },
         )
-        ctx.legacy_gate_adopted.add(candidate["node_id"])
-        ctx.migrated_gate_keys.add(legacy_key)
-        identity.setdefault("migration_origins", {})[candidate["node_id"]] = legacy_key
-        if candidate["node_id"] in ctx.pending_gates:
-            # The adoption keeps the node's pending status; rebind its key so the
-            # reach-time check resolves this same node under its new identity.
-            ctx.pending_gate_keys.pop(legacy_key, None)
-            ctx.pending_gate_keys[deterministic_key] = candidate["node_id"]
-        return node
 
     def _gate_node(self, kind: str, key: str, gate: dict[str, Any] | None) -> dict[str, Any] | None:
         """Load the persisted node a verified pending gate or an exact key denotes."""
@@ -1247,6 +1235,25 @@ class WorkflowEngine:
                 ),
                 EXIT_CONFLICT,
                 context={"wf_id": ctx.wf_id, "step_key": key, "node_id": node["node_id"], "kind": node["kind"]},
+            )
+        node_id = str(node["node_id"])
+        origins = ctx.gate_identity.get("key_origins") or {}
+        migrations = ctx.gate_identity.get("migration_origins") or {}
+        candidates = (ctx.gate_identity.get("legacy") or {}).get(kind, [])
+        deterministic = (ctx.gate_identity.get("deterministic") or {}).get(kind, [])
+        unproven = any(str(candidate["node_id"]) == node_id for candidate in (*candidates, *deterministic))
+        if origins.get(node_id) not in ("explicit", "auto") and (unproven or node_id in migrations):
+            self._raise_gate_conflict(
+                kind=kind,
+                message=(
+                    f"Workflow '{ctx.wf_id}' cannot prove whether gate {node_id} "
+                    f"({migrations.get(node_id, key)}) was explicit or implicit."
+                ),
+                context={
+                    "reason": "legacy_gate_origin_unprovable",
+                    "legacy_gate": {"node_id": node_id, "step_key": migrations.get(node_id, key)},
+                    "current_gate": {"step_key": key},
+                },
             )
         return node
 
@@ -1413,9 +1420,9 @@ class WorkflowEngine:
             # The claim clears pause state, so a pre-change timer's only recorded
             # schedule must be read before it is claimed.
             existing_resume_at = existing_run.get("resume_at")
-            # Read gate state before the claim approves waiting approvals: adoption
-            # needs to know which gates were paused under the old key scheme. Source
-            # identity for those gates is checked inside the claim transaction.
+            # Source identity for pending gates is checked inside the claim. Read
+            # provenance again after the claim, because a gate may be inserted
+            # between this preliminary read and ownership acquisition.
             gate_identity = self.store.load_gate_identity(run_id)
         work_cwd = Path(resolved_cwd_input or os.getcwd()).expanduser().resolve()
         owner_pid = os.getpid()
@@ -1440,6 +1447,7 @@ class WorkflowEngine:
                 clear_from_step=clear_from_step,
                 actor=self._actor,
             )
+            gate_identity = self.store.load_gate_identity(run_id)
         else:
             resolved_initiator = (
                 initiator_session_ref if initiator_session_ref is not None else caller_session_ref()
@@ -1865,8 +1873,10 @@ class WorkflowEngine:
                 # even for pre-change runs that recorded no key origin.
                 engine._claim_explicit_gate("approval", key)
             gate = engine._claimed_pending_gate("approval", key)
+            # Prove the existing node's kind before any checkpoint invalidation or
+            # upsert can mutate a node owned by another primitive.
+            node = engine._gate_node("approval", key, gate)
             if gate is not None:
-                node = engine._gate_node("approval", key, gate)
                 if node is None:
                     engine._raise_gate_conflict(
                         kind="approval",
@@ -1904,6 +1914,13 @@ class WorkflowEngine:
                     )
                 engine._forget_pending_gate(gate["node_id"])
                 return {"approved": True, "node_id": approved["node_id"], "reached": True}
+            if node is not None and node["status"] == "completed" and node["output_committed"]:
+                # A checkpoint proves approval only for the same complete prompt
+                # and role, including when the script derives them dynamically.
+                engine._require_recorded_gate("approval", node, role=role_text, detail=prompt, key=key)
+                engine.store.approve_pending_gate(
+                    wf_id, node["node_id"], expected_epoch=engine._ctx.run_epoch, actor=engine._actor
+                )
             ckpt = engine._lookup_valid_checkpoint(wf_id, key, None)
             if ckpt is not None:
                 return {"approved": True, "from_checkpoint": True, "node_id": ckpt["node_id"]}
@@ -2000,6 +2017,7 @@ class WorkflowEngine:
             if node is not None:
                 status = str(node["status"])
                 if status == "completed" and node["output_committed"]:
+                    engine._require_recorded_gate("timer", node, role=role_text, detail="", key=key)
                     # A timer that already fired must not pause again when the script
                     # recomputes a later time on a following replay.
                     output = node.get("output") if isinstance(node.get("output"), dict) else {}

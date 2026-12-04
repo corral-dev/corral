@@ -66,6 +66,27 @@ def normalize_corral_id(raw: str | None) -> str:
     return _normalize_suffix(text)
 
 
+def equivalent_session_refs(left: str | None, right: str | None) -> bool:
+    """Compare full refs, including the native-to-Corral alias across upgrades."""
+    if left == right:
+        return True
+    if not left or not right:
+        return False
+    normalized_left, normalized_right = normalize_corral_id(left), normalize_corral_id(right)
+    _, sep, suffix = normalized_left.partition(":")
+    if (sep and normalized_left == normalized_right and len(suffix) == CORRAL_ID_SUFFIX_LEN
+            and all(char in CROCKFORD_ALPHABET for char in suffix)):
+        return True
+    for native, compact in ((left, right), (right, left)):
+        runtime, _, sid = native.partition(":")
+        if not sid:
+            continue
+        derived = derive_corral_id(runtime, sid)
+        if derived and derived == normalize_corral_id(compact):
+            return True
+    return False
+
+
 def matches_corral_id(session: Mapping[str, object], ident: str | None) -> bool:
     """Return True when ``ident`` matches the session's derived Corral ID."""
     cid = corral_id_for_session(session)

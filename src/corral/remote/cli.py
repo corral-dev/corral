@@ -776,6 +776,9 @@ def _cmd_status(args) -> int:
         "quota": account.get("quota") or {},
     }
     if snapshot:
+        version = snapshot.get("version")
+        if isinstance(version, str) and version.strip():
+            data["version"] = version.strip()
         data["online"] = snapshot.get("online") or []
         data["recent"] = snapshot.get("recent") or []
         data["relay_online"] = bool(snapshot.get("relay_online"))

@@ -6,6 +6,26 @@ next version's section. A `Release: minor` or `Release: major` line requests a
 larger version step; `Release: hold <reason>` keeps the changes unreleased until
 the named acceptance is done.
 
+## 1.0.15
+
+### English
+
+- Keep terminal input and other sessions responsive while a remote session starts or restarts. A stop or deletion sent during a restart takes effect after it.
+- Confirm Claude Code and Pi model and effort changes in the running session without restarting or changing defaults.
+- Include the running daemon version in `corral remote status --json` so Mac update checks do not restart an already up-to-date host service.
+- Preserve message retries across the Corral ID upgrade and keep Git-ignored files out of `@` suggestions when Git returns no matches.
+
+### 简体中文
+
+- 远程会话启动或重启时，终端输入和其他会话照常响应。重启期间收到的停止或删除请求会在重启后执行。
+- Claude Code 与 Pi 的模型和推理档位只在当前会话中切换，不重启进程、不改默认设置，确认生效后才显示成功。
+- `corral remote status --json` 返回运行中守护进程的版本号，避免 Mac 端检查更新时误判版本过期而重启本地服务导致断联。
+- 升级 Corral 会话编号后仍可重试原消息；Git 返回空列表时，`@` 建议不再列出已忽略的文件。
+
+## 1.0.14
+
+Not published. Its changes ship in 1.0.15.
+
 ## 1.0.13
 
 ### English

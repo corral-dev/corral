@@ -39,7 +39,12 @@ read only this page. Open another guide only when a phase failure names it.
   Guides record only durable findings.
 - iPhone delivery succeeds once the AppShelf upload is verified. If direct installation fails,
   report it together with the Safari installation steps. Diagnosing MDM or AppShelf is a
-  separate task.
+  separate task. Report `verified_mdm` as an installation confirmed on enrolled devices,
+  while keeping the configured target's installation unverified unless separately checked:
+  the MDM records do not map device IDs to CoreDevice names. An unavailable or unverified
+  target is not proof that the app is absent. The 1.0.12 release driver's summary incorrectly
+  labels these states as `not installed`; inspect `logs/ios.deliver.log` for older releases and
+  check the target directly when it becomes available.
 
 ## Commands
 
@@ -141,7 +146,8 @@ that repository's lanes rerun from the start. Refresh is refused once a lane has
   network tests should use deliberately synthetic fixtures unrelated to any actual interface or
   overlay address.
 - A concurrent iPhone shipment can advance private Apple `main` while a Mac release notarizes. If the Mac tag was accepted and only `main` was rejected as non-fast-forward, use a clean checkout of current private `main` to merge the pinned Mac release commit. Review the merge against the new parent: only the Mac version/build and its release notes should change; the iPhone version and source must stay intact. Push a fast-forward update, confirm the original tag did not move, then `resume` the same prepared artifacts. The merged main commit does not become the Mac artifact source.
-- Network or notarization interruption: `resume` reuses confirmed artifacts and receipts. Reconcile an unknown external outcome against the target first; do not assume every backend offers exactly-once publication.
+- Network or notarization interruption: `resume` reuses confirmed artifacts and receipts. Reconcile an unknown external outcome against the target first; do not assume every backend offers exactly-once publication. If a newer version has since shipped, do not resume an older release over its current feed or Homebrew entry.
+- A detached Mac `public-source-push` can fail with Keychain error `-25320` and `could not read Username for 'https://github.com'`, even after notarization (observed in 1.0.12). Inspect the phase's `public-source-push*.log` and reconcile the public state before retrying. A later release succeeded; the original credential failure was not independently repaired or retested.
 - `mac.publish` read timeout after upload (2026-11-19): the anonymous digest check of an already
   uploaded asset (`download()` in `publish_public_release`) read-timed out, so the release existed
   with every asset while the latest flag, feeds, source release and Homebrew Cask stayed undone.

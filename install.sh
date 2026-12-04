@@ -172,9 +172,9 @@ fi
 if [ -z "$SESSKIT_REQ" ]; then
   # Keep in sync with scripts/sesskit_dep.py (curl|bash has no local helper).
   if [ "$SYSTEM" = "Darwin" ]; then
-    SESSKIT_REQ="sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl#sha256=392723a29d0a5ad43f34091cc40a3fecbaa4f95a866233558d1a5bf096b0f572"
+    SESSKIT_REQ="sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl#sha256=cad0661bbb7dff673022968301f1d607ba8acf6b791f3b8b8de8405e7546df34"
   else
-    SESSKIT_REQ="sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-py3-none-any.whl#sha256=4dbaba47e103f900d4056ca23da5305e30e5bc42db4cf93d630d3d52956f935d"
+    SESSKIT_REQ="sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-py3-none-any.whl#sha256=1d7bf3a5898c788a4b39150aae6f7f9df5644c68ae411604dfb1c40c70e47b6e"
   fi
 fi
 echo "正在安装依赖 sesskit ..."

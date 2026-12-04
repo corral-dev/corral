@@ -238,6 +238,28 @@ class SubmitSendTests(unittest.TestCase):
             control_cli.cmd_submit(args, None)
         self.assertEqual(caught.exception.code, "idempotency_conflict")
 
+    def test_retry_keeps_pre_upgrade_native_sender_and_target(self):
+        from corral.corral_id import derive_corral_id
+
+        old_sender = "codex:native-thread-123"
+        old_target = {**control.target_payload(self.session), "session_ref": "claude:s-1"}
+        args = _submit_args(if_version=old_target["version"])
+        args.target = "claude:s-1"
+        with (
+            mock.patch.object(control, "detect_sender", return_value=old_sender),
+            mock.patch.object(control_cli, "target_payload", return_value=old_target),
+            mock.patch.object(control, "agent_footer", return_value="[Corral] historical footer"),
+        ):
+            original = control_cli.cmd_submit(args, None)["data"]["run"]
+        saved = RunStore().get(original["run_id"], private=True)["spec"]["prompt"]
+        args.target = derive_corral_id("claude", "s-1")
+        with mock.patch.object(control, "detect_sender", return_value=derive_corral_id("codex", "native-thread-123")):
+            retried = control_cli.cmd_submit(args, None)["data"]
+        self.assertEqual(retried["status"], "existing")
+        self.assertEqual(retried["run"]["run_id"], original["run_id"])
+        self.assertEqual(retried["run"]["from_agent"], old_sender)
+        self.assertEqual(RunStore().get(original["run_id"], private=True)["spec"]["prompt"], saved)
+
     def test_retry_cannot_turn_historical_footer_into_user_text(self):
         args = _submit_args(if_version=self._version(), from_agent="opencode:ses_abc")
         with mock.patch.object(control, "agent_footer", return_value="[Corral] historical footer"):

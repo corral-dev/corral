@@ -268,7 +268,7 @@ class DependencyPin:
 
 
 # --- single source of truth -------------------------------------------------
-_SESSKIT_VERSION = "0.3.18"
+_SESSKIT_VERSION = "0.3.19"
 _SESSKIT_REPO = "x0c/sesskit"
 _SESSKIT_MACOS_NAME = (
     f"sesskit-{_SESSKIT_VERSION}-cp310-abi3-"
@@ -286,22 +286,21 @@ SESSKIT = DependencyPin(
         label="macos wheel",
         name=_SESSKIT_MACOS_NAME,
         url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_MACOS_NAME),
-        sha256="392723a29d0a5ad43f34091cc40a3fecbaa4f95a866233558d1a5bf096b0f572",
+        sha256="cad0661bbb7dff673022968301f1d607ba8acf6b791f3b8b8de8405e7546df34",
     ),
     pure_wheel=ArtifactSpec(
         label="pure wheel",
         name=_SESSKIT_PURE_NAME,
         url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_PURE_NAME),
-        sha256="4dbaba47e103f900d4056ca23da5305e30e5bc42db4cf93d630d3d52956f935d",
+        sha256="1d7bf3a5898c788a4b39150aae6f7f9df5644c68ae411604dfb1c40c70e47b6e",
     ),
     sdist=ArtifactSpec(
         label="sdist",
         name=_SESSKIT_SDIST_NAME,
         url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, _SESSKIT_SDIST_NAME),
-        sha256="092fd2f600261efc9f34a8dad51201902a3a64b1187ab5dda8a6252d93fe157d",
+        sha256="0792498ab90d57d53fc74a6bc47cabfe3e17ec2eeb365e6be0c141e4eb33ef1b",
     ),
-    # x0c/sesskit v0.3.18 does not publish a SHA256SUMS asset.
-    sha256sums_url=None,
+    sha256sums_url=_release_url(_SESSKIT_REPO, _SESSKIT_VERSION, "SHA256SUMS"),
 )
 
 _CONTROL_VERSION = "0.1.5"

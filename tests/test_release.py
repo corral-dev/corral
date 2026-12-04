@@ -66,6 +66,66 @@ class ContextLogTests(unittest.TestCase):
             self.assertEqual(log.read_text(), "confirmed delivery")
 
 
+class IosDeliverySummaryTests(unittest.TestCase):
+    def test_delivery_distinguishes_target_and_enrolled_device_installation(self):
+        cases = (
+            ("verified", None, "installed", None),
+            ("verified_mdm", "device_unavailable",
+             "installed on enrolled devices via MDM; target device not verified (device_unavailable)",
+             "iPhone target installation unverified"),
+            ("unverified", "device_unavailable", "target device installation unverified (device_unavailable)",
+             "iPhone target installation unverified"),
+            (None, None, "target device installation unverified (unknown)",
+             "iPhone target installation unverified"),
+        )
+        for installation, error, expected, limit in cases:
+            with self.subTest(installation=installation), tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                (ws / "apple-notes.md").write_text("### English\n\n- A fix.\n")
+                ctx = object.__new__(release.Context)
+                ctx.workspace, ctx.apple, ctx.logs = ws, ws / "apple", ws / "logs"
+                ctx.config = {"ios_device": "iPhone Max"}
+                release.write_state(ws, {
+                    "id": "test", "mode": "release", "status": "succeeded", "created": 1, "finished": 2,
+                    "versions": {"ios": {"to": "1.0.233"}}, "phases": {},
+                })
+                data = {"release_id": 704, "page_url": "https://example.com/app", "job_id": "job",
+                        "installation": installation, "install_error": {"code": error} if error else None}
+                result = mock.Mock(stdout=json.dumps({"data": data}), stderr="")
+                with mock.patch.object(release.subprocess, "run", return_value=result):
+                    message = release.phase_ios_deliver(ctx)
+                state = release.read_state(ws)
+                self.assertEqual(state["results"]["ios"]["install"], expected)
+                self.assertIn(expected, message)
+                state["phases"]["ios.deliver"] = {"status": "succeeded", "summary": message}
+                view = release.summary(state)
+                self.assertEqual(view["installed"]["ios.deliver"], message)
+                if limit:
+                    self.assertTrue(any(item.startswith(limit) for item in view["limits"]))
+                else:
+                    self.assertEqual(view["limits"], [])
+
+    def test_legacy_unconfirmed_delivery_still_offers_target_verification(self):
+        state = {"id": "old", "mode": "release", "status": "succeeded", "created": 1, "finished": 2,
+                 "versions": {"ios": {"to": "1.0.233"}}, "phases": {},
+                 "results": {"ios": {"install": "not installed (device_unavailable)"}}}
+        self.assertTrue(any(item.startswith("iPhone target installation unverified")
+                            for item in release.summary(state)["limits"]))
+
+    def test_delivery_requires_confirmed_upload_even_when_mdm_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "apple-notes.md").write_text("- A fix.\n")
+            ctx = object.__new__(release.Context)
+            ctx.workspace, ctx.apple, ctx.logs = ws, ws / "apple", ws / "logs"
+            ctx.config = {"ios_device": "iPhone Max"}
+            data = {"installation": "verified_mdm", "upload_error": {"code": "upload_failed"}}
+            result = mock.Mock(stdout=json.dumps({"data": data}), stderr="")
+            with mock.patch.object(release.subprocess, "run", return_value=result):
+                with self.assertRaises(release.Failure):
+                    release.phase_ios_deliver(ctx)
+
+
 class VersionTests(unittest.TestCase):
     def test_steps(self):
         self.assertEqual(release.next_version("0.24.356", "patch"), "0.24.357")

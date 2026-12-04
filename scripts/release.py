@@ -931,8 +931,16 @@ def phase_ios_deliver(ctx: Context) -> str:
     if not uploaded:
         raise Failure("AppShelf upload was not confirmed", log=ctx.log("ios.deliver"),
                       excerpt=[json.dumps(data.get("upload_error") or data.get("error"))])
-    install = "installed" if data.get("installation") == "verified" else \
-        f"not installed ({(data.get('install_error') or {}).get('code', data.get('installation'))})"
+    installation = data.get("installation")
+    install_error = (data.get("install_error") or {}).get("code")
+    if installation == "verified":
+        install = "installed"
+    elif installation == "verified_mdm":
+        install = "installed on enrolled devices via MDM; target device not verified"
+        if install_error:
+            install += f" ({install_error})"
+    else:
+        install = f"target device installation unverified ({install_error or installation or 'unknown'})"
     note(ctx.workspace, "ios", {"page_url": data.get("page_url"), "install": install, "job": data.get("job_id")})
     return f"uploaded to {data.get('page_url')}; {install}"
 
@@ -1196,9 +1204,11 @@ def summary(state: dict) -> dict:
     limits += [f"{n} {p['status']}" for n, p in phases.items() if p["status"] not in {"succeeded", "skipped"}]
     if results.get("linux_known_failures"):
         limits.append(f"Linux known failures matched: {len(results['linux_known_failures'])}")
-    if (results.get("ios") or {}).get("install", "").startswith("not installed"):
-        limits.append("iPhone not installed directly: open the AppShelf link in Safari, sign in with the passkey "
-                      "and tap the app to install")
+    ios_install = (results.get("ios") or {}).get("install", "")
+    if ios_install.startswith(("not installed", "installed on enrolled devices via MDM",
+                               "target device installation unverified")):
+        limits.append("iPhone target installation unverified: check the device directly or open the AppShelf link "
+                      "in Safari to install")
     if results.get("mac_connection"):
         limits.append("Mac host connection " + results["mac_connection"])
     if "cli" in versions and state["mode"] == "release":

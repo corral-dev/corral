@@ -2151,13 +2151,12 @@ class WorkflowStore:
         Before deterministic keys an implicit gate key was ``approval:<step_counter +
         1>`` / ``sleep:<step_counter + 1>`` and the node allocated right after used
         that same counter, so the key suffix always equals the node's own numeric ID
-        suffix. Only nodes satisfying that invariant and carrying no recorded key
-        origin are pre-change implicit gates; a gate created with an explicit user
-        key, including one shaped like ``approval:<n>``, records ``node.gate_key``
-        with that origin and is never an adoption candidate. Deterministic gates
-        carry their ``auto:<n>`` invocation index plus the original key recorded by
-        their ``node.key_migrated`` event, which separates a migrated pre-change gate
-        from a newly created gate of the same content.
+        suffix. Nodes satisfying that invariant and carrying no recorded key
+        origin are legacy candidates, not proven implicit gates: an explicit user
+        key could have the same shape. New gates record ``node.gate_key`` origin.
+        Deterministic gates carry their ``auto:<n>`` invocation index and any
+        ``node.key_migrated`` event, but migration alone does not prove the old
+        gate's origin.
         """
         key_prefix = {"approval": "approval", "timer": "sleep"}
         identity: dict[str, Any] = {

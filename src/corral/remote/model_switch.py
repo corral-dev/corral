@@ -15,6 +15,7 @@ import concurrent.futures
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import threading
@@ -75,6 +76,8 @@ def _load_disk_cache_locked() -> None:
                 continue
             ts = entry.get("updated_at")
             models = entry.get("models")
+            if rt == "pi" and entry.get("native_efforts_version") != 1:
+                continue
             if isinstance(ts, (int, float)) and isinstance(models, list) and models:
                 _catalog_cache[str(rt)] = (float(ts), models)
     except Exception:  # noqa: BLE001 — corrupt cache must never break discovery
@@ -86,7 +89,7 @@ def _save_disk_cache_locked() -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            rt: {"updated_at": ts, "models": models}
+            rt: {"updated_at": ts, "models": models, **({"native_efforts_version": 1} if rt == "pi" else {})}
             for rt, (ts, models) in _catalog_cache.items()
             if models
         }
@@ -442,9 +445,96 @@ class _CodexModelAdapter(RuntimeModelAdapter):
         return (*argv, *extra_argv)
 
 
-class _PiModelAdapter(RuntimeModelAdapter):
-    _PI_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+def _pi_native_efforts(executable: str) -> dict[str, list[str]] | None:
+    """Ask a separate non-persistent Pi process for each model's native levels."""
+    # Pi's configured extensions may register providers; suppressing them
+    # drops those models. The process is ephemeral and must not inherit the
+    # host's managed-session identity.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("CORRAL_", "SC_"))}
+    try:
+        proc = subprocess.Popen(
+            [executable, "--mode", "rpc", "--no-session", "--no-mcp", "--no-skills",
+             "--no-context-files", "--no-prompt-templates", "--no-themes"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0, env=env,
+        )
+    except OSError:
+        return None
+    deadline = time.monotonic() + 15.0
+    counter = 0
+    pending = b""
 
+    def request(kind: str, **params: str) -> dict[str, Any]:
+        nonlocal counter, pending
+        counter += 1
+        request_id = str(counter)
+        if proc.stdin is None or proc.stdout is None:
+            raise OSError("Pi RPC pipes are unavailable")
+        proc.stdin.write((json.dumps({"id": request_id, "type": kind, **params}) + "\n").encode())
+        while True:
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(value, dict) and value.get("id") == request_id:
+                    return value
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                raise TimeoutError("Pi model capability probe timed out")
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise OSError("Pi RPC exited")
+            pending += chunk
+            if len(pending) > 16 * 1024 * 1024:
+                raise ValueError("Pi model capability response exceeds the read limit")
+
+    try:
+        response = request("get_available_models")
+        data = response.get("data")
+        models = data.get("models") if isinstance(data, dict) else None
+        if not response.get("success") or not isinstance(models, list):
+            return None
+        results: dict[str, list[str]] = {}
+        for model in models:
+            if not isinstance(model, dict):
+                continue
+            provider = model.get("provider")
+            model_id = model.get("id")
+            if not isinstance(provider, str) or not isinstance(model_id, str) or not provider or not model_id:
+                continue
+            if not model.get("reasoning"):
+                results[f"{provider}/{model_id}"] = []
+                continue
+            switched = request("set_model", provider=provider, modelId=model_id)
+            if not switched.get("success"):
+                continue
+            levels = request("get_available_thinking_levels")
+            level_data = levels.get("data")
+            values = level_data.get("levels") if isinstance(level_data, dict) else None
+            if levels.get("success") and isinstance(values, list) and all(isinstance(x, str) for x in values):
+                results[f"{provider}/{model_id}"] = _sort_efforts(values)
+        return results
+    except (OSError, ValueError, TimeoutError):
+        return None
+    finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+class _PiModelAdapter(RuntimeModelAdapter):
     def __init__(self) -> None:
         super().__init__(
             runtime_id="pi",
@@ -471,6 +561,7 @@ class _PiModelAdapter(RuntimeModelAdapter):
         except (OSError, subprocess.SubprocessError):
             return []
 
+        native_efforts = _pi_native_efforts(exe)
         models: list[dict[str, Any]] = []
         seen: set[str] = set()
         for raw_line in proc.stdout.splitlines():
@@ -490,7 +581,8 @@ class _PiModelAdapter(RuntimeModelAdapter):
                 "id": full_id,
                 "label": model_id,
                 "provider": provider,
-                "efforts": list(self._PI_EFFORTS) if thinking else [],
+                "efforts": (native_efforts or {}).get(full_id, []) if thinking else [],
+                "_cacheable": native_efforts is not None,
             })
         return models
 
@@ -511,11 +603,24 @@ class _PiModelAdapter(RuntimeModelAdapter):
                 return (eid, clean_e)
         if "/" not in clean_m:
             suffix = f"/{low}"
-            for entry in catalog:
-                eid = str(entry.get("id") or "")
-                if eid.lower().endswith(suffix):
-                    return (eid, clean_e)
+            matches = [str(entry.get("id") or "") for entry in catalog
+                       if str(entry.get("id") or "").lower().endswith(suffix)]
+            if len(matches) == 1:
+                return (matches[0], clean_e)
         return (clean_m, clean_e)
+
+    def live_slash_commands(
+        self,
+        *,
+        model: str | None,
+        effort: str | None,
+    ) -> list[str] | None:
+        commands: list[str] = []
+        if model:
+            commands.append(f"/model {model}")
+        if effort:
+            commands.append(f"/thinking {effort}")
+        return commands or None
 
     def build_switch_argv(
         self,
@@ -537,6 +642,10 @@ class _PiModelAdapter(RuntimeModelAdapter):
 
 class _ClaudeModelAdapter(RuntimeModelAdapter):
     _BUNDLED_MODELS: list[dict[str, Any]] = [
+        {"id": "claude-opus-5-5", "label": "Opus 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+        {"id": "claude-sonnet-5-5", "label": "Sonnet 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+        {"id": "claude-haiku-5-5", "label": "Haiku 5.5", "efforts": ["low", "medium", "high"]},
+        {"id": "claude-fable-5-2", "label": "Fable 5.2", "efforts": ["low", "medium", "high", "xhigh", "max"]},
         {"id": "claude-opus-4-6", "label": "Opus 4.6", "efforts": ["low", "medium", "high", "xhigh", "max"]},
         {"id": "claude-sonnet-4-6", "label": "Sonnet 4.6", "efforts": ["low", "medium", "high", "xhigh", "max"]},
         {"id": "claude-haiku-4-5", "label": "Haiku 4.5", "efforts": ["low", "medium", "high"]},
@@ -546,6 +655,8 @@ class _ClaudeModelAdapter(RuntimeModelAdapter):
         super().__init__(
             runtime_id="claude",
             executable="claude",
+            # SessionHub uses Claude's native session-only picker, not argv or
+            # the direct slash-command setters which can save user-wide defaults.
             supports_model_switch=True,
             supports_effort_switch=True,
             use_disk_cache=False,
@@ -572,19 +683,6 @@ class _ClaudeModelAdapter(RuntimeModelAdapter):
             except Exception:  # noqa: BLE001
                 pass
         return models
-
-    def live_slash_commands(
-        self,
-        *,
-        model: str | None,
-        effort: str | None,
-    ) -> list[str] | None:
-        cmds: list[str] = []
-        if model:
-            cmds.append(f"/model {model}")
-        if effort:
-            cmds.append(f"/effort {effort}")
-        return cmds or None
 
     def build_switch_argv(
         self,
@@ -682,6 +780,10 @@ def get_adapter(runtime_id: str) -> RuntimeModelAdapter | None:
     return _ADAPTERS.get((runtime_id or "").strip().lower())
 
 
+def _cacheable_catalog(models: list[dict[str, Any]]) -> bool:
+    return bool(models) and all(item.get("_cacheable", True) for item in models)
+
+
 def _refresh_runtime_async(rt: str, adapter: RuntimeModelAdapter) -> None:
     with _catalog_lock:
         if rt in _refreshing:
@@ -691,7 +793,7 @@ def _refresh_runtime_async(rt: str, adapter: RuntimeModelAdapter) -> None:
     def _worker() -> None:
         try:
             models = adapter.discover()
-            if models:
+            if _cacheable_catalog(models):
                 with _catalog_lock:
                     _catalog_cache[rt] = (time.time(), models)
                     if adapter.use_disk_cache:
@@ -733,7 +835,7 @@ def _get_catalog(runtime_id: str, *, allow_blocking: bool = True) -> list[dict[s
 
     # Cold miss: run live discovery once. Never cache empty/failed results.
     models = adapter.discover()
-    if models:
+    if _cacheable_catalog(models):
         with _catalog_lock:
             _catalog_cache[rt] = (time.time(), models)
             if adapter.use_disk_cache:
@@ -770,7 +872,7 @@ def warm_model_catalogs() -> None:
                     models = fut.result()
                 except Exception:  # noqa: BLE001
                     models = []
-                if models:
+                if _cacheable_catalog(models):
                     with _catalog_lock:
                         _catalog_cache[rt] = (time.time(), models)
                         _save_disk_cache_locked()

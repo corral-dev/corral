@@ -1999,6 +1999,22 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "This session is not running in the background",
         "zh": "这条会话没有在后台运行",
     },
+    "remote.err.model_switch_draft": {
+        "en": "Finish or save the text in this session's terminal before switching models.",
+        "zh": "请先处理或保存这条会话终端里的输入，再切换模型。",
+    },
+    "remote.err.model_switch_not_ready": {
+        "en": "The session's terminal is not ready for a model change. Please try again shortly.",
+        "zh": "这条会话的终端暂时还不能切换模型，请稍后再试。",
+    },
+    "remote.err.model_switch_unsupported": {
+        "en": "This assistant can't change that setting from here. Use its terminal instead.",
+        "zh": "暂时无法在这里修改这个助手的设置，请在它的终端里操作。",
+    },
+    "remote.err.model_switch_unconfirmed": {
+        "en": "Couldn't confirm the model change. Check the session's terminal before trying again.",
+        "zh": "暂时无法确认模型是否切换，请先查看这条会话的终端。",
+    },
     "remote.err.no_keys": {
         "en": "No keys to send",
         "zh": "没有要发送的按键",

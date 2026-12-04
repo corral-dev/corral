@@ -135,12 +135,12 @@ wheels = [
 
 [[package]]
 name = "corral"
-version = "1.0.13"
+version = "1.0.15"
 source = { editable = "." }
 dependencies = [
     { name = "agent-session-control" },
-    { name = "sesskit", version = "0.3.18", source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" }, marker = "sys_platform == 'darwin'" },
-    { name = "sesskit", version = "0.3.18", source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-py3-none-any.whl" }, marker = "sys_platform != 'darwin'" },
+    { name = "sesskit", version = "0.3.19", source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" }, marker = "sys_platform == 'darwin'" },
+    { name = "sesskit", version = "0.3.19", source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-py3-none-any.whl" }, marker = "sys_platform != 'darwin'" },
     { name = "textual" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -166,8 +166,8 @@ requires-dist = [
     { name = "cryptography", marker = "extra == 'remote'", specifier = ">=42" },
     { name = "pillow", marker = "extra == 'remote'", specifier = ">=10" },
     { name = "segno", marker = "extra == 'remote'", specifier = ">=1.6" },
-    { name = "sesskit", marker = "sys_platform != 'darwin'", url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-py3-none-any.whl" },
-    { name = "sesskit", marker = "sys_platform == 'darwin'", url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" },
+    { name = "sesskit", marker = "sys_platform != 'darwin'", url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-py3-none-any.whl" },
+    { name = "sesskit", marker = "sys_platform == 'darwin'", url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" },
     { name = "textual", specifier = ">=8.0" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0.1" },
     { name = "websockets", specifier = ">=13" },
@@ -464,26 +464,26 @@ wheels = [
 
 [[package]]
 name = "sesskit"
-version = "0.3.18"
-source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" }
+version = "0.3.19"
+source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl" }
 resolution-markers = [
     "python_full_version >= '3.11' and sys_platform == 'darwin'",
     "python_full_version < '3.11' and sys_platform == 'darwin'",
 ]
 wheels = [
-    { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl", hash = "sha256:392723a29d0a5ad43f34091cc40a3fecbaa4f95a866233558d1a5bf096b0f572" },
+    { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-cp310-abi3-macosx_10_12_x86_64.macosx_11_0_arm64.macosx_10_12_universal2.whl", hash = "sha256:cad0661bbb7dff673022968301f1d607ba8acf6b791f3b8b8de8405e7546df34" },
 ]
 
 [[package]]
 name = "sesskit"
-version = "0.3.18"
-source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-py3-none-any.whl" }
+version = "0.3.19"
+source = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-py3-none-any.whl" }
 resolution-markers = [
     "python_full_version >= '3.11' and sys_platform != 'darwin'",
     "python_full_version < '3.11' and sys_platform != 'darwin'",
 ]
 wheels = [
-    { url = "https://github.com/x0c/sesskit/releases/download/v0.3.18/sesskit-0.3.18-py3-none-any.whl", hash = "sha256:4dbaba47e103f900d4056ca23da5305e30e5bc42db4cf93d630d3d52956f935d" },
+    { url = "https://github.com/x0c/sesskit/releases/download/v0.3.19/sesskit-0.3.19-py3-none-any.whl", hash = "sha256:1d7bf3a5898c788a4b39150aae6f7f9df5644c68ae411604dfb1c40c70e47b6e" },
 ]
 
 [[package]]

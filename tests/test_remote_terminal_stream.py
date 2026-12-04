@@ -132,6 +132,57 @@ class BarrierTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(self.events[1]["data"]), b"after")
         self.assertEqual((self.events[0]["cols"], self.events[0]["rows"]), (120, 30))
 
+    def test_slow_tick_size_probe_does_not_stall_live_output_or_snapshot_ordering(self) -> None:
+        first_snapshot = threading.Event()
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        events_ready = threading.Event()
+        resized_ready = threading.Event()
+
+        def on_event(payload: dict) -> None:
+            self.events.append(payload)
+            if payload.get("kind") == "snapshot" and payload.get("seq") == 1:
+                first_snapshot.set()
+            elif payload.get("kind") == "output":
+                events_ready.set()
+            elif payload.get("kind") == "snapshot" and payload.get("seq", 0) >= 3:
+                resized_ready.set()
+
+        class _SlowProbeChannel(_FakeChannel):
+            def request(self, *args, timeout=0):
+                if not first_snapshot.is_set():
+                    return ["120|30"]
+                probe_started.set()
+                release_probe.wait(5.0)
+                return ["100|30"]
+
+        channel = _SlowProbeChannel()
+        stream = ts.TerminalStream("pi:a", "pane-a", on_event, lambda: "pane-a")
+        stream._channel = channel
+        with mock.patch.object(embed, "active_channel", return_value=channel), \
+             mock.patch.object(ts, "_TICK_SECONDS", 0.05):
+            stream.start()
+            try:
+                self.assertTrue(first_snapshot.wait(3.0), "initial snapshot did not arrive")
+                self.assertTrue(probe_started.wait(3.0), "background size probe did not start")
+                started = time.monotonic()
+                channel.output_seq = 1
+                stream._on_data("%1", b"live-while-probing", 1)
+                self.assertTrue(events_ready.wait(0.5), "live output stalled behind slow _tick probe")
+                self.assertLess(time.monotonic() - started, 0.5)
+
+                release_probe.set()
+                self.assertTrue(resized_ready.wait(3.0), "resized snapshot did not arrive after probe")
+            finally:
+                release_probe.set()
+                stream.stop()
+                stream._thread.join(timeout=2.0)
+
+        kinds = [e["kind"] for e in self.events]
+        self.assertEqual(kinds[:3], ["snapshot", "output", "snapshot"])
+        self.assertEqual([e["seq"] for e in self.events[:3]], [1, 2, 3])
+        self.assertEqual(base64.b64decode(self.events[1]["data"]), b"live-while-probing")
+
     def test_native_navigation_holds_frames_then_discards_intermediate_bytes(self) -> None:
         self.stream._snapshot()
         before = list(self.events)

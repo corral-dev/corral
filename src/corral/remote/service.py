@@ -22,6 +22,8 @@ import inspect
 import re
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 
 from corral import __version__, observe
 from corral.i18n import t
@@ -259,6 +261,21 @@ _GLOBAL_HISTORY_READ_METHODS = frozenset(
     }
 )
 _MAX_GLOBAL_HISTORY_READS = 8
+# Preserve arrival order of accepted lifecycle mutations for each session
+# while keeping unrelated sessions, terminal traffic and list reads responsive.
+_CONCURRENT_LIFECYCLE_METHODS = frozenset(
+    {
+        protocol.M_SESSION_NEW,
+        protocol.M_SESSION_RESUME,
+        protocol.M_SESSION_RESTART,
+        protocol.M_SESSION_HANDOFF,
+        protocol.M_SESSION_COPY,
+        protocol.M_SESSION_STOP,
+        protocol.M_SESSION_DELETE,
+        protocol.M_SESSION_SET_MODEL,
+    }
+)
+_MAX_CONCURRENT_LIFECYCLE = 4
 
 
 class _DataBind:
@@ -310,6 +327,7 @@ class Connection:
         # Per connection, so one device's cold history read cannot make another
         # device's `projects.list` or `terminal.peek` retry.
         self.read_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_READS)
+        self.lifecycle_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_LIFECYCLE)
         # Ordered snapshot handoff for one channel. A `session.watch` response is
         # the baseline its following ephemeral frames apply to, so events for
         # that channel are queued while the response is built and written, then
@@ -500,6 +518,8 @@ class RemoteService:
         self._prompt_slots = threading.BoundedSemaphore(4)
         self._quota_slots = threading.BoundedSemaphore(4)
         self._startup_slots = threading.BoundedSemaphore(_MAX_STARTUP_QUERIES)
+        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_queues: dict[str, deque[Callable[[], None]]] = {}
         # Process-wide admission for generated-history/image/search reads.
         # Saturation refuses immediately; no waiter queue is created.
         self._history_read_slots = threading.BoundedSemaphore(
@@ -910,6 +930,9 @@ class RemoteService:
         if message.get("t") == "req" and method == protocol.M_SESSION_WATCH:
             self._dispatch_session_watch(connection, message, reply=reply)
             return
+        if message.get("t") == "req" and method in _CONCURRENT_LIFECYCLE_METHODS:
+            self._dispatch_lifecycle(connection, message, reply=reply)
+            return
         if message.get("t") != "req" or method not in _CONCURRENT_READ_METHODS:
             self.handle(connection, message, reply=reply)
             return
@@ -954,6 +977,67 @@ class RemoteService:
         except RuntimeError:
             release()
             inbound(protocol.error(req_id, protocol.E_UNAVAILABLE, t("remote.err.action_rate_limited")))
+
+    def _dispatch_lifecycle(self, connection: Connection, message: dict, *, reply=None) -> None:
+        """Queue at admission, before a worker can overtake an earlier request."""
+        method = str(message.get("m") or "")
+        inbound = reply if reply is not None else connection.send
+        req_id = int(message.get("id") or 0)
+        if not connection.lifecycle_slots.acquire(blocking=False):
+            inbound(protocol.error(req_id, protocol.E_UNAVAILABLE, t("remote.err.action_rate_limited")))
+            return
+
+        params = message.get("p")
+        raw_key = params.get("key") if isinstance(params, dict) else None
+        key = raw_key.strip() if isinstance(raw_key, str) and method != protocol.M_SESSION_NEW else ""
+        resolver = getattr(self.hub, "resolve_session_key", None)
+        if key and connection.paired and resolver is not None:
+            try:
+                key = resolver(key) or key
+            except Exception:
+                # The ordinary handler still validates and resolves the target.
+                pass
+
+        def run() -> None:
+            try:
+                if not connection.closed:
+                    self.handle(connection, message, reply=inbound)
+            except Exception as exc:
+                observe.event("remote_method_failed", method=method, error=str(exc))
+                with contextlib.suppress(Exception):
+                    inbound(protocol.error(req_id, protocol.E_INTERNAL, t("remote.err.internal")))
+            finally:
+                connection.lifecycle_slots.release()
+
+        try:
+            if not key or not connection.paired:
+                threading.Thread(target=run, daemon=True, name="remote-lifecycle-rpc").start()
+                return
+            with self._lifecycle_lock:
+                queue = self._lifecycle_queues.get(key)
+                if queue is not None:
+                    queue.append(run)
+                    return
+                self._lifecycle_queues[key] = deque([run])
+                try:
+                    threading.Thread(target=self._drain_lifecycle, args=(key,), daemon=True,
+                                     name="remote-lifecycle-rpc").start()
+                except RuntimeError:
+                    del self._lifecycle_queues[key]
+                    raise
+        except RuntimeError:
+            connection.lifecycle_slots.release()
+            inbound(protocol.error(req_id, protocol.E_UNAVAILABLE, t("remote.err.action_rate_limited")))
+
+    def _drain_lifecycle(self, key: str) -> None:
+        while True:
+            with self._lifecycle_lock:
+                queue = self._lifecycle_queues[key]
+                if not queue:
+                    del self._lifecycle_queues[key]
+                    return
+                run = queue.popleft()
+            run()
 
     def _check_access(self, connection: Connection, method: str, params: dict) -> None:
         """Shared pre-handler admission: revocation, pairing, readiness, readonly.

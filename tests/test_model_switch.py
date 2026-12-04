@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,7 @@ from unittest.mock import patch
 from corral.models import LaunchPlan
 from corral.remote import model_switch
 from corral.remote.sessions import ActionError, SessionHub
+from corral.runtime.pi import PiRuntime
 
 
 class ModelSwitchTests(unittest.TestCase):
@@ -214,18 +216,81 @@ class ModelSwitchTests(unittest.TestCase):
         with (
             patch("shutil.which", return_value="/usr/local/bin/pi"),
             patch("subprocess.run", return_value=ok),
+            patch("corral.remote.model_switch._pi_native_efforts", return_value={
+                "subswap-codex/gpt-6.1-terra": ["low", "medium", "high"],
+                "llm-gateway/fast-no-think": ["off"],
+            }),
         ):
             info = model_switch.discover_runtime_models("pi", current_model="gpt-6.1-terra")
         self.assertIs(info["can_switch_model"], True)
         self.assertIs(info["can_switch_effort"], True)
+        self.assertEqual(info["efforts"], ["low", "medium", "high"])
         self.assertEqual(info["current_model"], "subswap-codex/gpt-6.1-terra")
-        self.assertIsNone(
-            model_switch.build_live_slash_commands("pi", model="subswap-codex/gpt-6.1-terra", effort="high")
+        self.assertEqual(
+            model_switch.build_live_slash_commands("pi", model="subswap-codex/gpt-6.1-terra", effort="high"),
+            ["/model subswap-codex/gpt-6.1-terra", "/thinking high"],
         )
         self.assertEqual(
             model_switch.build_resume_extra_argv("pi", model="gpt-6.1-terra", effort="high"),
             ("--model", "subswap-codex/gpt-6.1-terra", "--thinking", "high"),
         )
+
+    def test_pi_rpc_reads_per_model_levels_without_host_identity(self) -> None:
+        fake_pi = self.tmp_path / "fake-pi"
+        fake_pi.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+current = ""
+for line in sys.stdin:
+    cmd = json.loads(line)
+    kind = cmd["type"]
+    result = {"id": cmd["id"], "type": "response", "command": kind, "success": True}
+    if os.environ.get("CORRAL_SESSION_ID"):
+        result["success"] = False
+    elif kind == "get_available_models":
+        result["data"] = {"models": [
+            {"provider": "one", "id": "same", "reasoning": True},
+            {"provider": "two", "id": "same", "reasoning": True},
+        ]}
+    elif kind == "set_model":
+        current = cmd["provider"]
+    elif kind == "get_available_thinking_levels":
+        result["data"] = {"levels": ["low", "high"] if current == "one" else ["off", "medium"]}
+    print(json.dumps(result), flush=True)
+''', encoding="utf-8")
+        fake_pi.chmod(0o755)
+        with patch.dict(os.environ, {"CORRAL_SESSION_ID": "fixture-hosted-id"}):
+            levels = model_switch._pi_native_efforts(str(fake_pi))
+        self.assertEqual(levels, {"one/same": ["low", "high"], "two/same": ["off", "medium"]})
+
+    def test_pi_legacy_disk_catalog_with_invented_levels_is_not_reused(self) -> None:
+        cache = self.tmp_path / "cache" / "corral" / "model_catalog.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text(json.dumps({"pi": {"updated_at": 99999999999, "models": [
+            {"id": "a/old", "label": "old", "efforts": ["off", "max"]},
+            {"id": "a/other", "label": "other", "efforts": ["off", "max"]},
+        ]}}), encoding="utf-8")
+        with patch.object(model_switch._PiModelAdapter, "discover", return_value=[]) as discover:
+            info = model_switch.discover_runtime_models("pi", current_model="a/old")
+        self.assertFalse(info["can_switch_effort"])
+        discover.assert_called_once()
+
+    def test_pi_failed_level_probe_does_not_fabricate_efforts(self) -> None:
+        sample = (
+            "provider model context max-out thinking images\n"
+            "openai model-a 128K 16K yes yes\n"
+            "openai model-b 128K 16K yes yes\n"
+        )
+        ok = subprocess.CompletedProcess(["pi", "--list-models"], 0, stdout=sample, stderr="")
+        with (
+            patch("shutil.which", return_value="/usr/local/bin/pi"),
+            patch("subprocess.run", return_value=ok),
+            patch("corral.remote.model_switch._pi_native_efforts", return_value=None),
+        ):
+            info = model_switch.discover_runtime_models("pi", current_model="openai/model-a")
+        self.assertTrue(info["can_switch_model"])
+        self.assertFalse(info["can_switch_effort"])
+        self.assertTrue(all(not item["efforts"] for item in info["models"]))
+        self.assertNotIn("pi", model_switch._catalog_cache)
 
     def test_opencode_is_honestly_read_only(self) -> None:
         info = model_switch.discover_runtime_models("opencode", current_model="opencode-go/deepseek-v4.1-flash")
@@ -237,43 +302,13 @@ class ModelSwitchTests(unittest.TestCase):
             (),
         )
 
-    def test_claude_live_slash_and_resume_argv(self) -> None:
-        info = model_switch.discover_runtime_models("claude", current_model="claude-opus-4-6")
-        self.assertIs(info["can_switch_model"], True)
-        self.assertIs(info["can_switch_effort"], True)
-        self.assertEqual(
-            model_switch.build_live_slash_commands("claude", model="claude-sonnet-4-6", effort="high"),
-            ["/model claude-sonnet-4-6", "/effort high"],
+    def test_claude_catalog_uses_session_only_picker_without_direct_setters(self) -> None:
+        info = model_switch.discover_runtime_models("claude", current_model="claude-opus-5-5")
+        self.assertTrue(info["can_switch_model"])
+        self.assertTrue(info["can_switch_effort"])
+        self.assertIsNone(
+            model_switch.build_live_slash_commands("claude", model="claude-sonnet-5-5", effort="high"),
         )
-        self.assertEqual(
-            model_switch.build_resume_extra_argv("claude", model="claude-sonnet-4-6", effort="high"),
-            ("--model", "claude-sonnet-4-6", "--effort", "high"),
-        )
-
-    def test_set_session_model_claude_live_uses_slash_commands(self) -> None:
-        sess_file = self.tmp_path / "sess.jsonl"
-        sess_file.write_text("{}\n", encoding="utf-8")
-        session = {
-            "source": "claude",
-            "id": "s-1",
-            "path": str(sess_file),
-            "cwd": str(self.tmp_path),
-            "keepalive_name": "corral-claude-s-1",
-            "attention_kind": "idle",
-        }
-        hub = SessionHub()
-        sent_paste: list[str] = []
-        sent_keys: list[str] = []
-        with (
-            patch.object(hub, "require_session", return_value=session),
-            patch("corral.remote.sessions.embed.pane_liveness", return_value="alive"),
-            patch("corral.remote.sessions.embed.paste", side_effect=lambda n, t: sent_paste.append(t) or True),
-            patch("corral.remote.sessions.embed.send_key", side_effect=lambda n, k: sent_keys.append(k) or True),
-        ):
-            res = hub.set_session_model("claude:s-1", model="claude-sonnet-4-6", effort="high")
-        self.assertEqual(res, {"ok": True, "model": "claude-sonnet-4-6", "reasoning_level": "high"})
-        self.assertEqual(sent_paste, ["/model claude-sonnet-4-6", "/effort high"])
-        self.assertEqual(sent_keys, ["Enter", "Enter"])
 
     def test_set_session_model_rejects_while_working(self) -> None:
         session = {
@@ -289,6 +324,197 @@ class ModelSwitchTests(unittest.TestCase):
             with self.assertRaises(ActionError) as exc_info:
                 hub.set_session_model("codex:s-2", model="gpt-6.2-sol")
         self.assertEqual(exc_info.exception.code, "unavailable")
+
+
+class PiLiveSwitchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "session.jsonl"
+        self.path.write_text(
+            json.dumps({"type": "model_change", "id": "m0", "parentId": None,
+                        "provider": "one", "modelId": "shared"}) + "\n"
+            + json.dumps({"type": "thinking_level_change", "id": "e0", "parentId": "m0",
+                          "thinkingLevel": "medium"}) + "\n",
+            encoding="utf-8",
+        )
+        self.session = {
+            "source": "pi", "id": "session", "path": str(self.path), "cwd": self.tmp.name,
+            "keepalive_name": "pane", "attention_kind": "idle",
+        }
+        self.runtime = PiRuntime()
+        self.hub = SessionHub.__new__(SessionHub)
+        self.hub._lock = threading.RLock()
+        self.hub._restart_locks = {}
+        self.hub.require_session = mock.Mock(return_value=self.session)
+        self.hub._runtime_of = mock.Mock(return_value=self.runtime)
+        self.hub.store = mock.Mock()
+        self.hub.store.find_session.return_value = self.session
+        self.catalog = [
+            {"id": "one/shared", "label": "shared", "efforts": ["medium", "high"]},
+            {"id": "two/shared", "label": "shared", "efforts": ["medium", "high"]},
+        ]
+        self.editor = ""
+        self.sent: list[str] = []
+        self.apply = True
+        self.status = "alive"
+
+    def _capture(self, *_args) -> str:
+        rule = "─" * 80
+        return f"{rule}\n{self.editor}\n{rule}\n"
+
+    def _paste(self, _pane: str, text: str):
+        self.editor = text
+        self.sent.append(text)
+        return mock.Mock(ok=True, uncertain=False)
+
+    def _enter(self, _pane: str, *_keys: str):
+        command = self.editor
+        self.editor = ""
+        if self.apply:
+            if command.startswith("/model "):
+                provider, model = command.removeprefix("/model ").split("/", 1)
+                row = {"type": "model_change", "provider": provider, "modelId": model}
+            else:
+                row = {"type": "thinking_level_change", "thinkingLevel": command.removeprefix("/thinking ")}
+            previous = json.loads(self.path.read_text(encoding="utf-8").splitlines()[-1])
+            row["id"] = f"new{len(self.sent)}"
+            row["parentId"] = previous.get("id")
+            with self.path.open("a", encoding="utf-8") as out:
+                out.write(json.dumps(row) + "\n")
+        return mock.Mock(ok=True, uncertain=False)
+
+    def _patches(self, stack: contextlib.ExitStack):
+        stack.enter_context(patch("corral.remote.model_switch._get_catalog", return_value=self.catalog))
+        stack.enter_context(patch("corral.remote.sessions.embed.pane_liveness", side_effect=lambda _n: self.status))
+        stack.enter_context(patch("corral.remote.sessions.embed.capture", side_effect=self._capture))
+        stack.enter_context(patch(
+            "corral.remote.sessions.embed.input_transaction", return_value=contextlib.nullcontext(),
+        ))
+        stack.enter_context(patch("corral.remote.sessions.embed.paste_detailed", side_effect=self._paste))
+        stack.enter_context(patch("corral.remote.sessions.embed.send_key_detailed", side_effect=self._enter))
+        stack.enter_context(patch("corral.remote.sessions._PI_SWITCH_TIMEOUT", 0.12, create=True))
+        return stack.enter_context(patch.object(self.hub, "_restart_locked"))
+
+    def test_live_switch_distinguishes_provider_and_never_restarts(self) -> None:
+        with contextlib.ExitStack() as stack:
+            restart = self._patches(stack)
+            result = self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.sent, ["/model two/shared"])
+        self.assertEqual(result["model"], "two/shared")
+        restart.assert_not_called()
+
+    def test_ambiguous_model_is_rejected_without_input(self) -> None:
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="shared")
+        self.assertEqual(self.sent, [])
+
+    def test_disappearing_session_binding_is_rejected_without_input(self) -> None:
+        self.hub.store.find_session.return_value = None
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.sent, [])
+
+    def test_draft_even_punctuation_only_is_never_submitted_or_discarded(self) -> None:
+        self.editor = "---"
+        with contextlib.ExitStack() as stack:
+            restart = self._patches(stack)
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.editor, "---")
+        self.assertEqual(self.sent, [])
+        restart.assert_not_called()
+
+    def test_override_never_counts_as_native_confirmation(self) -> None:
+        model_switch.record_switch_override(self.session, model="two/shared", effort="medium")
+        self.apply = False
+        try:
+            with contextlib.ExitStack() as stack:
+                self._patches(stack)
+                with self.assertRaises(ActionError):
+                    self.hub.set_session_model("pi:session", model="two/shared")
+            self.assertEqual(self.sent, ["/model two/shared"])
+        finally:
+            with model_switch._override_lock:
+                model_switch._switch_overrides.clear()
+
+    def test_scoped_selector_requires_exact_query_model_and_provider(self) -> None:
+        selector = "\n".join([
+            "Scope: all | scoped", "tab scope (all/scoped)", "> two/shared",
+            "→   shared (Shared Model) [two]", "    shared [one]",
+        ])
+        with patch("corral.remote.sessions.embed.capture", return_value=selector):
+            self.assertTrue(self.hub._pi_scoped_selector("pane", "two/shared", selected=False))
+            self.assertTrue(self.hub._pi_scoped_selector("pane", "two/shared", selected=True))
+            self.assertFalse(self.hub._pi_scoped_selector("pane", "one/shared", selected=True))
+        wrong = selector.replace("→   shared (Shared Model) [two]", "→   shared [one]")
+        with patch("corral.remote.sessions.embed.capture", return_value=wrong):
+            self.assertFalse(self.hub._pi_scoped_selector("pane", "two/shared", selected=True))
+
+    def test_historical_effort_alone_does_not_count_as_live_state(self) -> None:
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            result = self.hub.set_session_model("pi:session", effort="medium")
+        self.assertEqual(self.sent, ["/thinking medium"])
+        self.assertEqual(result["reasoning_level"], "medium")
+
+    def test_same_model_is_confirmed_by_a_new_native_selection(self) -> None:
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            self.hub.set_session_model("pi:session", model="one/shared")
+        self.assertEqual(self.sent, ["/model one/shared"])
+
+    def test_unrelated_history_append_does_not_confirm_same_model(self) -> None:
+        def append_unrelated(_pane: str, *_keys: str):
+            self.editor = ""
+            with self.path.open("a", encoding="utf-8") as out:
+                out.write(json.dumps({"type": "custom", "id": "other", "parentId": "e0"}) + "\n")
+            return mock.Mock(ok=True, uncertain=False)
+
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            stack.enter_context(patch("corral.remote.sessions.embed.send_key_detailed", side_effect=append_unrelated))
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="one/shared")
+        self.assertEqual(self.sent, ["/model one/shared"])
+
+    def test_unknown_pane_never_restarts_or_sends(self) -> None:
+        self.status = "unknown"
+        with contextlib.ExitStack() as stack:
+            restart = self._patches(stack)
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.sent, [])
+        restart.assert_not_called()
+
+    def test_unreadable_composer_never_sends_or_restarts(self) -> None:
+        with contextlib.ExitStack() as stack:
+            restart = self._patches(stack)
+            stack.enter_context(patch("corral.remote.sessions.embed.capture", return_value="startup"))
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.sent, [])
+        restart.assert_not_called()
+
+    def test_both_parameters_are_confirmed_sequentially(self) -> None:
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            result = self.hub.set_session_model("pi:session", model="two/shared", effort="high")
+        self.assertEqual(self.sent, ["/model two/shared", "/thinking high"])
+        self.assertEqual(result, {"ok": True, "model": "two/shared", "reasoning_level": "high"})
+
+    def test_unconfirmed_native_command_is_not_reported_as_success(self) -> None:
+        self.apply = False
+        with contextlib.ExitStack() as stack:
+            self._patches(stack)
+            with self.assertRaises(ActionError):
+                self.hub.set_session_model("pi:session", model="two/shared")
+        self.assertEqual(self.sent, ["/model two/shared"])
+        self.assertIsNone(model_switch.get_switch_override(self.session))
 
 
 class _CodexRuntime:
@@ -377,6 +603,10 @@ class SetSessionModelTruthfulnessTests(unittest.TestCase):
         stack.enter_context(patch("corral.remote.sessions.embed.is_alive", return_value=False))
         kill = stack.enter_context(patch("corral.remote.sessions.keepalive.kill"))
         stack.enter_context(patch("corral.remote.sessions._raise_if_failed_at_start"))
+        stack.enter_context(patch(
+            "corral.remote.sessions.embed.input_transaction", return_value=contextlib.nullcontext(),
+        ))
+        stack.enter_context(patch("corral.control_worker._composer_region_text", return_value=""))
         stack.enter_context(patch("corral.remote.sessions.time.sleep"))
         return host_session, pane_liveness, kill
 
@@ -411,29 +641,39 @@ class SetSessionModelTruthfulnessTests(unittest.TestCase):
         host_session.assert_not_called()
         kill.assert_not_called()
 
-    def test_restart_that_lost_its_binding_resumes_with_the_switch_argv(self) -> None:
+    def test_restart_with_vanished_binding_preserves_the_live_pane(self) -> None:
         session = self._session(name="old-pane")
         stored = dict(session, keepalive_name="")
         hub = self._hub(session, stored=stored)
         hub.require_session = mock.Mock(side_effect=[session, stored])
-        hosted: list[LaunchPlan] = []
 
         def liveness(name: str) -> str:
             return "alive" if name == "old-pane" else "dead"
 
         with contextlib.ExitStack() as stack:
-            _host, _liveness, _kill = self._isolation(
-                stack,
-                liveness=liveness,
-                host=lambda plan, *a, **k: hosted.append(plan) or "corral-codex-s-switch",
-            )
-            result = hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+            host, _liveness, kill = self._isolation(stack, liveness=liveness)
+            with self.assertRaises(ActionError):
+                hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(len(hosted), 1)
-        self.assertIn("-m", hosted[0].argv)
-        self.assertIn("gpt-6.2-sol", hosted[0].argv)
-        self.assertEqual(model_switch.get_switch_override(session), ("gpt-6.2-sol", None))
+        host.assert_not_called()
+        kill.assert_not_called()
+        self.assertIsNone(model_switch.get_switch_override(session))
+
+    def test_restart_switch_preserves_native_draft(self) -> None:
+        session = self._session(name="old-pane")
+        hub = self._hub(session, stored=session)
+        runtime = _CodexRuntime()
+        runtime.composer_region = lambda screen: screen
+        hub._runtime_of.return_value = runtime
+        with contextlib.ExitStack() as stack:
+            host, _liveness, kill = self._isolation(
+                stack, liveness=lambda name: "alive" if name == "old-pane" else "dead",
+            )
+            stack.enter_context(patch("corral.control_worker._composer_region_text", return_value="› !!!"))
+            with self.assertRaises(ActionError):
+                hub.set_session_model("codex:s-switch", model="gpt-6.2-sol")
+        host.assert_not_called()
+        kill.assert_not_called()
 
     def test_restart_never_reuses_a_live_ident_pane_for_a_switch(self) -> None:
         session = self._session(name="old-pane")

@@ -37,6 +37,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 from corral import embed
 from corral.terminal_navigation_state import frame_state
@@ -55,6 +56,21 @@ _COALESCE_SECONDS = 0.012
 # and cursor blinks, which are what a fixed window is actually for.
 _COALESCE_MAX_PENDING_BYTES = 2 * 1024
 _TICK_SECONDS = 1.0
+_TICK_WORKERS = 4
+_tick_executor_lock = threading.Lock()
+_tick_executor: ThreadPoolExecutor | None = None
+
+
+def _get_tick_executor() -> ThreadPoolExecutor:
+    global _tick_executor
+    if _tick_executor is None:
+        with _tick_executor_lock:
+            if _tick_executor is None:
+                _tick_executor = ThreadPoolExecutor(
+                    max_workers=_TICK_WORKERS,
+                    thread_name_prefix="terminal-tick",
+                )
+    return _tick_executor
 _MAX_EVENT_BYTES = 256 * 1024
 # A flusher that cannot keep up drops the backlog and resnapshots instead.
 _MAX_PENDING_BYTES = 8 * 1024 * 1024
@@ -268,6 +284,8 @@ class TerminalStream:
         # Reentrant: an emit can synchronously kick a revoked device, whose
         # detach stops this stream on the emitting thread.
         self._emit_lock = threading.RLock()
+        self._maintenance_lock = threading.Lock()
+        self._maintenance_in_flight = False
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"terminal-stream-{key[:16]}")
 
     # -- lifecycle -----------------------------------------------------
@@ -424,21 +442,44 @@ class TerminalStream:
                 continue
 
     def _tick(self) -> None:
-        """Keep votes fresh, follow resizes by other viewers, rebind on restart."""
+        """Keep channel alive on the publisher thread; probe votes/size off-thread."""
         channel = self._live_channel()
         if channel is None:
             return
-        effective = self._effective_size(self._vote_snapshot())
-        if effective is not None:
-            self._apply_size(effective)
-        result = channel.request("display-message", "-p", "-t", self.name, "#{pane_width}|#{pane_height}")
-        if result:
-            try:
-                width, height = (int(v) for v in result[0].split("|"))
-            except ValueError:
+        with self._maintenance_lock:
+            if self._maintenance_in_flight:
                 return
-            if (width, height) != self._size:
-                self._need_snapshot.set()
+            self._maintenance_in_flight = True
+        try:
+            _get_tick_executor().submit(self._run_maintenance, channel, self.name)
+        except RuntimeError:
+            with self._maintenance_lock:
+                self._maintenance_in_flight = False
+
+    def _run_maintenance(self, channel: embed.ControlChannel, name: str) -> None:
+        """Renew size votes and check external pane resizes without blocking live output."""
+        try:
+            if self._stop.is_set() or self._channel is not channel or self.name != name:
+                return
+            effective = self._effective_size(self._vote_snapshot())
+            if effective is not None and not self._stop.is_set() and self.name == name:
+                self._apply_size(effective)
+            if self._stop.is_set() or self._channel is not channel or self.name != name:
+                return
+            result = channel.request("display-message", "-p", "-t", name, "#{pane_width}|#{pane_height}")
+            if result and not self._stop.is_set() and self._channel is channel and self.name == name:
+                try:
+                    width, height = (int(v) for v in result[0].split("|"))
+                except ValueError:
+                    return
+                if self._size != (0, 0) and (width, height) != self._size:
+                    self._need_snapshot.set()
+                    self._wake.set()
+        except Exception:
+            pass
+        finally:
+            with self._maintenance_lock:
+                self._maintenance_in_flight = False
 
     def _apply_theme(self) -> None:
         # The tick rebinds a dead channel and marks the report pending again.

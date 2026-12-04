@@ -34,7 +34,12 @@ represents the legitimate pre-frame conversation fallback.
   Start a synthetic, deterministic command on that socket and verify it is
   alive and its captured screen contains the expected fixture marker before
   treating any UI assertion as meaningful. Cleanup must run on success, failure,
-  and interruption without touching a different socket.
+  and interruption without touching a different socket. A shell-input fixture
+  must explicitly start an unconfigured interactive shell and wait for its own
+  prompt, rather than inheriting the builder's tmux configuration or login
+  shell. The 1.0.14 Linux release test sent Enter to a host Zsh multiline binding
+  that inserted a newline; it never executed the arithmetic used to verify the
+  control channel.
 - Generate fixture timestamps from the current run or pass an explicit clock to
   pure date-bucket helpers. Do not use fixed historical dates that silently
   move into older/collapsed buckets over time. Acceptance fixtures use

@@ -422,20 +422,18 @@ return {{"ok": True}}
             pause_reason="Review deploy",
         )
 
-        done = asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["post"], "the post-approval step must run exactly once")
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         approvals = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"]
-        self.assertEqual(len(approvals), 1, "resume must adopt the paused gate, not allocate a second one")
+        self.assertEqual(len(approvals), 1)
         self.assertEqual(approvals[0]["node_id"], "approval-0003")
-        self.assertEqual(approvals[0]["step_key"], "approval:auto:1")
-        self.assertEqual(approvals[0]["status"], "completed")
+        self.assertEqual(approvals[0]["step_key"], "approval:3")
+        self.assertEqual(approvals[0]["status"], "waiting_input")
         audit = [row[0] for row in self._audit_rows("SELECT action FROM audit_log ORDER BY rowid")]
-        self.assertEqual(audit.count("workflow.migrate_gate_key"), 1, "gate key migration must be audited")
-        events = self.store.list_events(wf_id)["events"]
-        migrated = [e for e in events if e.get("kind") == "node.key_migrated"]
-        self.assertEqual(len(migrated), 1)
-        self.assertEqual(migrated[0]["payload"], {"from": "approval:3", "to": "approval:auto:1", "kind": "approval"})
+        self.assertNotIn("workflow.migrate_gate_key", audit)
+        self.assertNotIn("workflow.approve_gate", audit)
 
     def test_stranded_pre_change_gate_blocks_instead_of_approving(self) -> None:
         marker = self.work / "deterministic-gate-marker.txt"
@@ -485,10 +483,10 @@ return {{"ok": True}}
 
         with self.assertRaises(WorkflowError) as caught:
             asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        # The deterministic occurrence node already owns this gate, so the leftover
-        # pre-change node is never adopted over it and is never reached either. Its
-        # unproven identity must block downstream work instead of being approved.
-        self.assertEqual(caught.exception.code, "pending_gate_unreached")
+        # Neither the deterministic occurrence nor the older pending gate has
+        # recorded key origin, so replay must stop before consuming either.
+        self.assertEqual(caught.exception.code, "gate_identity_ambiguous")
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
         self.assertEqual(_marker_lines(marker), [])
         nodes = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"}
         self.assertEqual(nodes["approval-0004"]["step_key"], "approval:auto:1")
@@ -529,14 +527,15 @@ return {{"ok": True}}
             resume_at=wake_at,
         )
 
-        done = asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["after"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         timers = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "timer"]
-        self.assertEqual(len(timers), 1, "resume must adopt the paused timer, not allocate a second one")
+        self.assertEqual(len(timers), 1)
         self.assertEqual(timers[0]["node_id"], "timer-0003")
-        self.assertEqual(timers[0]["step_key"], "sleep:auto:1")
-        self.assertEqual(timers[0]["status"], "completed")
+        self.assertEqual(timers[0]["step_key"], "sleep:3")
+        self.assertEqual(timers[0]["status"], "paused")
 
     def test_pre_change_paused_gate_with_changed_script_conflicts_inside_the_claim(self) -> None:
         marker = self.work / "legacy-mismatch-marker.txt"
@@ -577,14 +576,15 @@ return {{"ok": True}}
         self.assertEqual(run_rec["run_epoch"], 1)
         self.assertIsNone(run_rec["error"])
 
-        # The actionable recovery works: resume the saved snapshot and adopt once.
-        done = asyncio.run(self._engine().run_script(original, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["post"])
-        approvals = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"]
-        self.assertEqual(len(approvals), 1)
-        self.assertEqual(approvals[0]["node_id"], "approval-0003")
-        self.assertEqual(approvals[0]["step_key"], "approval:auto:1")
+        # Even the saved source cannot establish whether the origin-less legacy
+        # key was explicit or implicit; preserve it instead of transferring it.
+        with self.assertRaises(WorkflowError) as ambiguous:
+            asyncio.run(self._engine().run_script(original, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(ambiguous.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
+        approval = self.store.get_node(wf_id, "approval-0003")
+        self.assertEqual(approval["step_key"], "approval:3")
+        self.assertEqual(approval["status"], "waiting_input")
 
     def test_pre_change_paused_gate_deleted_from_script_conflicts_inside_the_claim(self) -> None:
         marker = self.work / "legacy-deleted-marker.txt"
@@ -811,6 +811,41 @@ return {{"ok": True}}
         self.assertEqual(_marker_lines(marker), ["prep"])
         self.assertEqual(self.store.get_node(wf_id, "approval-9999")["status"], "waiting_input")
         self.assertEqual(self.store.get_workflow_run(wf_id)["status"], "failed")
+
+    def test_gate_origin_is_reloaded_after_concurrent_preclaim_insert(self) -> None:
+        marker = self.work / "concurrent-origin-marker.txt"
+        script = f'''
+await wait_for_approval("Review")
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+return {{"ok": True}}
+'''
+        wf_id = "wf_concurrent_origin"
+        self._seed_legacy_paused_run(wf_id, script, nodes=[], pause_reason="Review")
+        load_identity = self.store.load_gate_identity
+        reads = 0
+
+        def insert_after_first_read(run_id: str) -> dict:
+            nonlocal reads
+            identity = load_identity(run_id)
+            reads += 1
+            if reads == 1:
+                self.store.upsert_node(
+                    wf_id, "approval-0001", step_key="approval:auto:1", kind="approval",
+                    role="Review", status="waiting_input", progress_note="Review", started_at=time.time(),
+                )
+            return identity
+
+        with mock.patch.object(self.store, "load_gate_identity", side_effect=insert_after_first_read):
+            with self.assertRaises(WorkflowError) as caught:
+                asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertGreaterEqual(reads, 2)
+        self.assertEqual(_marker_lines(marker), [])
+        gate = self.store.get_node(wf_id, "approval-0001")
+        self.assertEqual(gate["status"], "waiting_input")
+        self.assertFalse(gate["output_committed"])
+        actions = [row[0] for row in self._audit_rows("SELECT action FROM audit_log ORDER BY rowid")]
+        self.assertNotIn("workflow.approve_gate", actions)
 
     def test_same_source_branch_skip_blocks_side_effects_and_completion(self) -> None:
         marker = self.work / "branch-marker.txt"
@@ -1048,7 +1083,7 @@ return {{"ok": True}}
             )
         return node
 
-    def test_three_identical_pre_change_approvals_adopt_in_recorded_order(self) -> None:
+    def test_three_identical_pre_change_approvals_keep_ambiguous_records(self) -> None:
         marker = self.work / "three-gates-marker.txt"
         script = f"""
 phase("Gates")
@@ -1073,19 +1108,19 @@ return {{"ok": True}}
             pause_reason="Continue?",
         )
 
-        done = asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         approvals = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"}
-        self.assertEqual(len(approvals), 3, "recorded identical gates must not allocate new nodes")
+        self.assertEqual(len(approvals), 3)
         self.assertEqual(
             [approvals[nid]["step_key"] for nid in ("approval-0003", "approval-0005", "approval-0007")],
-            ["approval:auto:1", "approval:auto:2", "approval:auto:3"],
+            ["approval:3", "approval:5", "approval:7"],
         )
-        for node in approvals.values():
-            self.assertEqual(node["status"], "completed")
+        self.assertEqual(approvals["approval-0007"]["status"], "waiting_input")
 
-    def test_three_identical_pre_change_timers_adopt_in_recorded_order(self) -> None:
+    def test_three_identical_pre_change_timers_keep_ambiguous_records(self) -> None:
         marker = self.work / "three-timers-marker.txt"
         wake_at = time.time() - 60
         script = f"""
@@ -1112,19 +1147,19 @@ return {{"ok": True}}
             resume_at=wake_at,
         )
 
-        done = asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         timers = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "timer"}
-        self.assertEqual(len(timers), 3, "recorded identical timers must not allocate new nodes")
+        self.assertEqual(len(timers), 3)
         self.assertEqual(
             [timers[nid]["step_key"] for nid in ("timer-0003", "timer-0005", "timer-0007")],
-            ["sleep:auto:1", "sleep:auto:2", "sleep:auto:3"],
+            ["sleep:3", "sleep:5", "sleep:7"],
         )
-        for node in timers.values():
-            self.assertEqual(node["status"], "completed")
+        self.assertEqual(timers["timer-0007"]["status"], "paused")
 
-    def test_partially_migrated_pre_change_gate_adopts_remaining_in_order(self) -> None:
+    def test_partially_migrated_pre_change_gate_does_not_prove_origin(self) -> None:
         marker = self.work / "partial-migration-marker.txt"
         script = f"""
 phase("Gates")
@@ -1146,21 +1181,21 @@ return {{"ok": True}}
             ],
             pause_reason="Continue?",
         )
-        # Simulate the earlier legitimate adoption of the first recorded gate: the
-        # node keeps its ID and records its migration origin, so the remaining
-        # recorded gate is still provably next in order.
+        # A previous migration preserves the old key, but does not prove whether
+        # that key was implicit or explicitly chosen by the workflow author.
         self.store.adopt_legacy_gate_key(
             wf_id, "approval-0003", legacy_key="approval:3", step_key="approval:auto:1", actor="tester"
         )
 
-        done = asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         approvals = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"}
-        self.assertEqual(len(approvals), 2, "no new gate may be allocated for the remaining recorded gate")
+        self.assertEqual(len(approvals), 2)
         self.assertEqual(approvals["approval-0003"]["step_key"], "approval:auto:1")
-        self.assertEqual(approvals["approval-0005"]["step_key"], "approval:auto:2")
-        self.assertEqual(approvals["approval-0005"]["status"], "completed")
+        self.assertEqual(approvals["approval-0005"]["step_key"], "approval:5")
+        self.assertEqual(approvals["approval-0005"]["status"], "waiting_input")
 
     def test_new_gate_before_unbound_pre_change_gate_fails_closed(self) -> None:
         marker = self.work / "fresh-gate-marker.txt"
@@ -1202,7 +1237,7 @@ return {{"ok": True}}
         with self.assertRaises(WorkflowError) as caught:
             asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
         self.assertEqual(caught.exception.code, "gate_identity_ambiguous")
-        self.assertEqual(caught.exception.context["reason"], "new_gate_before_unbound_preexisting_gate")
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
         self.assertEqual(_marker_lines(marker), [], "an unprovable gate identity must not run downstream work")
         approvals = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"}
         self.assertEqual(set(approvals), {"approval-0003", "approval-0004"})
@@ -1384,6 +1419,153 @@ return {{"ok": True}}
         self.assertEqual(approved["status"], "completed")
         self.assertEqual(approved["gate_detail_hash"], digest)
 
+    def test_completed_approval_checkpoint_revalidates_dynamic_prompt(self) -> None:
+        marker = self.work / "completed-approval-post.txt"
+        prompt_file = self.work / "completed-approval-prompt.txt"
+        allow = self.work / "completed-approval-allow.txt"
+        prompt_file.write_text("safe", encoding="utf-8")
+        script = f'''
+with open({str(prompt_file)!r}, encoding="utf-8") as fh:
+    prompt = fh.read()
+await wait_for_approval(prompt, step_key="gate")
+await shell("test -e {shlex.quote(str(allow))}", step_key="required", check=True)
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+return {{"ok": True}}
+'''
+        wf_id = "wf_completed_approval_changed_prompt"
+        engine = self._engine()
+        self.assertEqual(asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id))["status"], "paused")
+        with self.assertRaises(WorkflowError) as failed:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(failed.exception.code, "shell_failed")
+        gate = _nodes_by_key(self.store, wf_id)["gate"][0]
+        self.assertEqual(gate["status"], "completed")
+        self.assertEqual(gate["output"], {"approved": True})
+        prompt_file.write_text("dangerous", encoding="utf-8")
+        allow.touch()
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.code, "gate_identity_ambiguous")
+        self.assertEqual(caught.exception.context["reason"], "pending_gate_content_changed")
+        self.assertEqual(_marker_lines(marker), [])
+        after = self.store.get_node(wf_id, gate["node_id"])
+        self.assertEqual(after["status"], "completed")
+        self.assertEqual(after["gate_detail_hash"], gate["gate_detail_hash"])
+        self.assertEqual(after["output"], gate["output"])
+        prompt_file.write_text("safe", encoding="utf-8")
+        replay = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(replay["status"], "completed")
+        self.assertEqual(_marker_lines(marker), ["post"])
+        actions = [row[0] for row in self._audit_rows("SELECT action FROM audit_log ORDER BY rowid")]
+        self.assertEqual(actions.count("workflow.approve_gate"), 1)
+
+    def test_completed_approval_without_positive_output_is_not_reused(self) -> None:
+        marker = self.work / "negative-approval-post.txt"
+        script = f'''
+await wait_for_approval("Review", step_key="gate")
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+return {{"ok": True}}
+'''
+        wf_id = "wf_negative_approval_checkpoint"
+        self._seed_legacy_paused_run(
+            wf_id, script, nodes=[{
+                "node_id": "approval-0001", "step_key": "gate", "kind": "approval", "node_type": "step",
+                "role": "Review", "status": "completed", "progress_note": "Review",
+                "output": {"approved": False}, "output_committed": True, "started_at": time.time(),
+            }], pause_reason="test",
+        )
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.code, "gate_not_approvable")
+        self.assertEqual(_marker_lines(marker), [])
+        self.assertEqual(self.store.get_node(wf_id, "approval-0001")["output"], {"approved": False})
+
+    def test_legacy_note_at_exact_truncation_boundary_is_unprovable(self) -> None:
+        marker = self.work / "legacy-exact-200-post.txt"
+        prompt_file = self.work / "legacy-exact-200-prompt.txt"
+        prompt_file.write_text("X" * 200 + "old suffix", encoding="utf-8")
+        script = f'''
+with open({str(prompt_file)!r}, encoding="utf-8") as fh:
+    prompt = fh.read()
+await wait_for_approval(prompt)
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+return {{"ok": True}}
+'''
+        wf_id = "wf_legacy_exact_200"
+        self._seed_legacy_paused_run(
+            wf_id, script, nodes=[{
+                "node_id": "approval-0001", "step_key": "approval:1", "kind": "approval", "node_type": "step",
+                "role": "X" * 64, "status": "waiting_input", "progress_note": "X" * 200,
+                "started_at": time.time(),
+            }], pause_reason="X" * 64,
+        )
+        prompt_file.write_text("X" * 200, encoding="utf-8")
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "gate_prompt_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
+        gate = self.store.get_node(wf_id, "approval-0001")
+        self.assertEqual(gate["status"], "waiting_input")
+        self.assertEqual(gate["step_key"], "approval:1")
+        self.assertFalse(gate["output_committed"])
+
+    def test_dynamic_or_aliased_explicit_legacy_key_cannot_be_inherited(self) -> None:
+        for suffix, explicit in (
+            ("dynamic", 'await wait_for_approval("Review", step_key="approval:" + str(1))'),
+            ("alias", 'gate = wait_for_approval\nawait gate("Review", **{"step_key": "approval:" + str(1)})'),
+        ):
+            with self.subTest(case=suffix):
+                marker = self.work / f"legacy-explicit-{suffix}-post.txt"
+                past = time.time() - 60
+                script = f'''
+await sleep_until({past!r}, reason="cooldown", step_key="legacy-cooldown")
+await wait_for_approval("Review")
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+{explicit}
+return {{"ok": True}}
+'''
+                wf_id = f"wf_legacy_explicit_{suffix}"
+                self._seed_legacy_paused_run(
+                    wf_id, script, nodes=[
+                        self._legacy_approval_node("approval-0001", 1, role="Review", status="completed"),
+                        {**self._legacy_timer_node("timer-0001", 1, reason="cooldown", status="paused"),
+                         "step_key": "legacy-cooldown"},
+                    ], pause_reason="cooldown", resume_at=past,
+                )
+                with self.assertRaises(WorkflowError) as caught:
+                    asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+                self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+                self.assertEqual(_marker_lines(marker), [])
+                gate = self.store.get_node(wf_id, "approval-0001")
+                self.assertEqual(gate["step_key"], "approval:1")
+                self.assertEqual(gate["status"], "completed")
+                self.assertEqual(gate["output"], {"approved": True})
+                self.assertFalse(any(e["kind"] == "node.key_migrated" for e in self.store.list_events(wf_id)["events"]))
+
+    def test_approval_rejects_existing_shell_or_timer_key_without_mutation(self) -> None:
+        for kind, first in (
+            ("shell", 'await shell("true", step_key="shared")'),
+            ("timer", 'await sleep_until(0, step_key="shared")'),
+        ):
+            with self.subTest(kind=kind):
+                marker = self.work / f"kind-collision-{kind}.txt"
+                script = f'''
+{first}
+await wait_for_approval("Review", step_key="shared")
+await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
+return {{"ok": True}}
+'''
+                wf_id = f"wf_gate_kind_{kind}"
+                with self.assertRaises(WorkflowError) as caught:
+                    asyncio.run(self._engine().run_script(script, name=wf_id, wf_id=wf_id))
+                self.assertEqual(caught.exception.code, "gate_kind_mismatch")
+                self.assertEqual(_marker_lines(marker), [])
+                nodes = _nodes_by_key(self.store, wf_id)["shared"]
+                self.assertEqual(len(nodes), 1)
+                self.assertEqual(nodes[0]["kind"], kind)
+                self.assertEqual(nodes[0]["status"], "completed")
+                self.assertTrue(nodes[0]["output_committed"])
+
     def test_legacy_truncated_prompt_fails_closed_instead_of_approving_by_prefix(self) -> None:
         marker = self.work / "legacy-long-prompt-marker.txt"
         script = (
@@ -1523,7 +1705,7 @@ return {{"ok": True}}
         marker = self.work / "legacy-timer-ambiguity-marker.txt"
         future = time.time() + 3600
         script = f"""
-await sleep_until({future!r}, reason="cooldown")
+await sleep_until({future!r}, reason="cooldown", step_key="legacy-cooldown")
 await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")
 return {{"ok": True}}
 """
@@ -1531,7 +1713,8 @@ return {{"ok": True}}
         self._seed_legacy_paused_run(
             wf_id,
             script,
-            nodes=[self._legacy_timer_node("timer-0001", 1, reason="cooldown", status="paused")],
+            nodes=[{**self._legacy_timer_node("timer-0001", 1, reason="cooldown", status="paused"),
+                    "step_key": "legacy-cooldown"}],
             pause_reason="cooldown",
         )
         with self.assertRaises(WorkflowError) as caught:
@@ -1542,8 +1725,8 @@ return {{"ok": True}}
         self.assertEqual(self.store.get_node(wf_id, "timer-0001")["status"], "paused")
 
         two = (
-            f'await sleep_until({future!r}, reason="first")\n'
-            f'await sleep_until({future!r}, reason="second")\n'
+            f'await sleep_until({future!r}, reason="first", step_key="legacy-first")\n'
+            f'await sleep_until({future!r}, reason="second", step_key="legacy-second")\n'
             f'await shell("echo post >> {shlex.quote(str(marker))}", step_key="post")\n'
             'return {"ok": True}\n'
         )
@@ -1552,8 +1735,10 @@ return {{"ok": True}}
             wf_id,
             two,
             nodes=[
-                self._legacy_timer_node("timer-0001", 1, reason="first", status="paused"),
-                self._legacy_timer_node("timer-0003", 3, reason="second", status="paused"),
+                {**self._legacy_timer_node("timer-0001", 1, reason="first", status="paused"),
+                 "step_key": "legacy-first"},
+                {**self._legacy_timer_node("timer-0003", 3, reason="second", status="paused"),
+                 "step_key": "legacy-second"},
             ],
             pause_reason="first",
             resume_at=future,
@@ -1566,7 +1751,7 @@ return {{"ok": True}}
         self.assertEqual(self.store.get_node(wf_id, "timer-0001")["status"], "paused")
         self.assertEqual(self.store.get_node(wf_id, "timer-0003")["status"], "paused")
 
-    def test_pre_change_explicit_approval_key_is_not_adopted_by_an_implicit_gate(self) -> None:
+    def test_pre_change_explicit_shaped_approval_without_origin_is_not_reused(self) -> None:
         marker = self.work / "legacy-explicit-approval-marker.txt"
         script = f"""
 await wait_for_approval("Review", step_key="approval:1")
@@ -1594,23 +1779,15 @@ return {{"ok": True}}
         )
         self.assertNotIn("approval-0001", self.store.load_gate_identity(wf_id)["key_origins"])
         engine = self._engine()
-        second = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(second["status"], "paused")
-        self.assertEqual(second["pause_reason"], "Review")
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
         self.assertEqual(_marker_lines(marker), [])
-        explicit = self.store.get_node(wf_id, "approval-0001")
-        self.assertEqual(explicit["status"], "completed")
-        self.assertEqual(explicit["step_key"], "approval:1")
-        implicit = _nodes_by_key(self.store, wf_id)["approval:auto:2"][0]
-        self.assertNotEqual(implicit["node_id"], "approval-0001")
-        self.assertEqual(implicit["status"], "waiting_input")
-
-        done = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
-        approvals = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"]
-        self.assertEqual(len(approvals), 2, "the implicit gate must allocate its own node")
-        self.assertTrue(all(n["status"] == "completed" for n in approvals))
+        gate = self.store.get_node(wf_id, "approval-0001")
+        self.assertEqual(gate["status"], "waiting_input")
+        self.assertEqual(gate["step_key"], "approval:1")
+        self.assertFalse(gate["output_committed"])
+        self.assertEqual(len([n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"]), 1)
 
     def test_pre_change_completed_explicit_approval_stays_bound_to_its_explicit_key(self) -> None:
         marker = self.work / "legacy-completed-explicit-approval-marker.txt"
@@ -1654,16 +1831,18 @@ return {{"ok": True}}
         )
         self.assertNotIn("approval-0001", self.store.load_gate_identity(wf_id)["key_origins"])
         engine = self._engine()
-        done = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         approvals = {n["node_id"]: n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"}
         self.assertEqual(set(approvals), {"approval-0001", "approval-0002"})
         self.assertEqual(approvals["approval-0001"]["step_key"], "approval:1")
-        self.assertEqual(approvals["approval-0002"]["step_key"], "approval:auto:2")
-        self.assertTrue(all(n["status"] == "completed" for n in approvals.values()))
+        self.assertEqual(approvals["approval-0001"]["status"], "completed")
+        self.assertEqual(approvals["approval-0002"]["step_key"], "approval:2")
+        self.assertEqual(approvals["approval-0002"]["status"], "waiting_input")
 
-    def test_pre_change_explicit_timer_key_is_not_adopted_by_an_implicit_timer(self) -> None:
+    def test_pre_change_explicit_shaped_timer_without_origin_is_not_reused(self) -> None:
         marker = self.work / "legacy-explicit-timer-marker.txt"
         past = time.time() - 60
         future = time.time() + 1.0
@@ -1694,30 +1873,20 @@ return {{"ok": True}}
         )
         self.assertNotIn("timer-0001", self.store.load_gate_identity(wf_id)["key_origins"])
         engine = self._engine()
-        second = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(second["status"], "paused")
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
         self.assertEqual(_marker_lines(marker), [])
-        explicit = self.store.get_node(wf_id, "timer-0001")
-        self.assertEqual(explicit["status"], "completed")
-        self.assertEqual(explicit["step_key"], "sleep:1")
-        implicit = _nodes_by_key(self.store, wf_id)["sleep:auto:2"][0]
-        self.assertNotEqual(implicit["node_id"], "timer-0001")
-        self.assertEqual(implicit["status"], "paused")
-        self.assertAlmostEqual(implicit["gate_deadline_at"], future, delta=0.01)
-
-        time.sleep(max(0.0, future - time.time()) + 0.1)
-        done = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
-        timers = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "timer"]
-        self.assertEqual(len(timers), 2, "the implicit timer must allocate its own node")
-        self.assertTrue(all(n["status"] == "completed" for n in timers))
+        timer = self.store.get_node(wf_id, "timer-0001")
+        self.assertEqual(timer["status"], "paused")
+        self.assertEqual(timer["step_key"], "sleep:1")
+        self.assertEqual(len([n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "timer"]), 1)
 
     def test_pre_change_completed_explicit_gate_is_not_adopted_before_its_explicit_reach(self) -> None:
         marker = self.work / "legacy-completed-explicit-marker.txt"
         past = time.time() - 60
         script = f"""
-await sleep_until({past!r}, reason="cooldown")
+await sleep_until({past!r}, reason="cooldown", step_key="legacy-cooldown")
 await wait_for_approval("Review")
 await wait_for_approval("Review", step_key="approval:1")
 await shell("echo done >> {shlex.quote(str(marker))}", step_key="done")
@@ -1744,7 +1913,7 @@ return {{"ok": True}}
                 },
                 {
                     "node_id": "timer-0001",
-                    "step_key": "sleep:1",
+                    "step_key": "legacy-cooldown",
                     "node_type": "step",
                     "kind": "timer",
                     "role": "cooldown",
@@ -1775,12 +1944,14 @@ return {{"ok": True}}
         self.assertNotEqual(implicit["node_id"], "approval-0001")
         self.assertEqual(implicit["status"], "waiting_input")
 
-        done = asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
-        self.assertEqual(done["status"], "completed")
-        self.assertEqual(_marker_lines(marker), ["done"])
+        with self.assertRaises(WorkflowError) as caught:
+            asyncio.run(engine.run_script(script, name=wf_id, wf_id=wf_id, resume=True))
+        self.assertEqual(caught.exception.context["reason"], "legacy_gate_origin_unprovable")
+        self.assertEqual(_marker_lines(marker), [])
         approvals = [n for n in self.store.get_graph(wf_id)["nodes"] if n["kind"] == "approval"]
         self.assertEqual(len(approvals), 2)
         self.assertTrue(all(n["status"] == "completed" for n in approvals))
+        self.assertEqual(self.store.get_node(wf_id, "approval-0001")["step_key"], "approval:1")
 
 
 class OwnershipClaimTests(unittest.TestCase):

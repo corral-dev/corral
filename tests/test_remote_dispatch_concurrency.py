@@ -39,6 +39,10 @@ class _DispatchHub:
     def __init__(self) -> None:
         self.slow_started = threading.Event()
         self.release_slow = threading.Event()
+        self.resume_started = threading.Event()
+        self.release_resume = threading.Event()
+        self.active_resumes = 0
+        self.max_active_resumes = 0
         self.list_started = threading.Event()
         self.release_list = threading.Event()
         self.active_reads = 0
@@ -69,6 +73,18 @@ class _DispatchHub:
         finally:
             with self._lock:
                 self.active_reads -= 1
+
+    def resume_session(self, key: str) -> dict:
+        with self._lock:
+            self.active_resumes += 1
+            self.max_active_resumes = max(self.max_active_resumes, self.active_resumes)
+        try:
+            self.resume_started.set()
+            self.release_resume.wait(10.0)
+            return {"key": key, "hosted": True, "live": True}
+        finally:
+            with self._lock:
+                self.active_resumes -= 1
 
     # -- frames that must stay on the reader thread ----------------------
     def terminal_attach(self, key, viewer, cols, rows, *, vote, active=True):
@@ -591,6 +607,77 @@ class ConversationWatchHeadOfLineTests(_ChannelFixture):
         for req_id in range(10, 10 + bound):
             self.assertTrue(self._response(req_id)["ok"])
 
+    def test_slow_session_resume_does_not_block_terminal_input_or_attach(self) -> None:
+        self._send(1, protocol.M_SESSION_RESUME, {"key": "pi:cold"})
+        self.assertTrue(self.hub.resume_started.wait(3.0))
+
+        started = time.monotonic()
+        self._send(2, protocol.M_TERMINAL_ATTACH, {"key": "pi:active", "cols": 100, "rows": 30})
+        self._send(3, protocol.M_TERMINAL_INPUT, {"key": "pi:active", "data": "aGk="})
+        attach_res = self._response(2, timeout=3.0)
+        input_res = self._response(3, timeout=3.0)
+        elapsed = time.monotonic() - started
+
+        self.assertTrue(attach_res["ok"], attach_res)
+        self.assertTrue(input_res["ok"], input_res)
+        self.assertLess(elapsed, _FOLLOWING_FRAME_BOUND)
+        self.assertEqual(self.hub.inputs, [b"hi"])
+
+        self.hub.release_resume.set()
+        resume_res = self._response(1, timeout=3.0)
+        self.assertTrue(resume_res["ok"], resume_res)
+
+    def test_stop_follows_earlier_restart_of_same_session_including_alias(self) -> None:
+        running = True
+        key = "pi:canonical"
+
+        def restart(target):
+            nonlocal running
+            running = False
+            self.hub.resume_started.set()
+            if not self.hub.release_resume.wait(5):
+                raise AssertionError("restart barrier timed out")
+            running = True
+            return {"key": target}
+
+        def stop(target):
+            nonlocal running
+            running = False
+
+        with (
+            mock.patch.object(self.hub, "restart_session", restart, create=True),
+            mock.patch.object(self.hub, "stop_session", stop, create=True),
+            mock.patch.object(self.hub, "resolve_session_key", return_value=key, create=True),
+        ):
+            try:
+                self._send(20, protocol.M_SESSION_RESTART, {"key": key})
+                self.assertTrue(self.hub.resume_started.wait(3))
+                self._send(21, protocol.M_SESSION_STOP, {"key": "pi:alias", "confirm": True})
+                self._send(22, protocol.M_TERMINAL_INPUT, {"key": "pi:other", "data": "aGk="})
+                self.assertTrue(self._response(22, timeout=3)["ok"])
+                self.assertNotIn(21, self._response_ids())
+                self.hub.release_resume.set()
+                self.assertTrue(self._response(20)["ok"])
+                self.assertTrue(self._response(21)["ok"])
+                self.assertFalse(running)
+            finally:
+                self.hub.release_resume.set()
+
+    def test_lifecycle_saturation_returns_unavailable_without_blocking(self) -> None:
+        bound = service_module._MAX_CONCURRENT_LIFECYCLE
+        for req_id in range(20, 20 + bound):
+            self._send(req_id, protocol.M_SESSION_RESUME, {"key": f"pi:{req_id}"})
+        self._wait_for(lambda: self.hub.max_active_resumes == bound, timeout=10.0)
+
+        self._send(99, protocol.M_SESSION_RESUME, {"key": "pi:overflow"})
+        rejected = self._response(99, timeout=3.0)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["e"]["code"], protocol.E_UNAVAILABLE)
+
+        self.hub.release_resume.set()
+        for req_id in range(20, 20 + bound):
+            self.assertTrue(self._response(req_id)["ok"])
+
 
 class WhitelistTests(unittest.TestCase):
     def test_only_slow_read_only_methods_are_offloaded(self) -> None:
@@ -616,6 +703,19 @@ class WhitelistTests(unittest.TestCase):
                 protocol.M_SESSION_EXPORT,
                 protocol.M_QUOTAS_SNAPSHOT,
                 protocol.M_PLUGIN_LIST,
+            }),
+        )
+        self.assertEqual(
+            service_module._CONCURRENT_LIFECYCLE_METHODS,
+            frozenset({
+                protocol.M_SESSION_NEW,
+                protocol.M_SESSION_RESUME,
+                protocol.M_SESSION_RESTART,
+                protocol.M_SESSION_HANDOFF,
+                protocol.M_SESSION_COPY,
+                protocol.M_SESSION_STOP,
+                protocol.M_SESSION_DELETE,
+                protocol.M_SESSION_SET_MODEL,
             }),
         )
         # Ordering-sensitive frames must never join the generic read whitelist.
